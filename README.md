@@ -95,7 +95,7 @@ Alternatively, make `7th-vfx-convertor.command` executable and double-click it i
 
 Launchers resolve paths relative to their own folder, including paths containing spaces. On Windows, you can also double-click `7th-vfx-convertor.bat`.
 
-`Help → Check for Updates` requires a Git clone. ZIP downloads and copied `publish/` contents have no `.git` directory and cannot self-update this way.
+`Help → Update (Only Linux Update)` checks for a newer release, starts an independent terminal, closes the converter and restarts it after installation. It requires a clean Git clone, a supported Linux terminal, and `.venv/bin/python`. Updates fast-forward to the selected release tag from `origin`; local changes and divergent commits are preserved by refusing the update. Dependencies are installed with uv (or pip), and the Rust player is rebuilt when available. On failure the terminal stays open and a journal is kept in the application configuration directory under `logs/`. ZIP downloads and copied `publish/` contents cannot self-update. Windows keeps the release check only.
 
 ## Formats
 
@@ -116,6 +116,8 @@ The **Display** selector above the player offers **sRGB Monitor** and **Rec.709 
 Pixel aspect can be detected automatically (including EXR metadata) or set manually. `Keep Original Pixels` preserves the raster; `Resize to Square Pixels` adjusts it for square-pixel delivery. For example, a 2880 × 2160 source with PAR 2.0 displays at 5760 × 2160.
 
 Use embedded audio or `Audio Input` for an external file. `Add Audio Without Re-encoding Video` copies the MP4 video stream and encodes/muxes audio; resize, FPS and color controls are disabled in that mode.
+
+For audio-only conversion, leave `Input` empty, add the source to `Audio Input`, and choose the format (MP3, WAV or AAC) and quality in `Audio Only`. The output path follows the audio source; video and color settings are not applied.
 
 Presets store conversion, range, geometry, color and audio settings locally. Overwriting output requires the explicit overwrite option; source media must not be overwritten.
 

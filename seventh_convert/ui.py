@@ -187,7 +187,7 @@ def _app_config_dir() -> Path:
 
 def _app_repo_root() -> Path | None:
     candidate = Path(__file__).resolve().parent.parent
-    if (candidate / ".git").is_dir():
+    if (candidate / ".git").exists():
         return candidate
     return None
 
@@ -926,77 +926,6 @@ class UpdateCheckWorker(QThread):
         self.up_to_date.emit(tag)
 
 
-class SelfUpdateWorker(QThread):
-    def __init__(self, repo_root: Path) -> None:
-        super().__init__()
-        self.repo_root = repo_root
-        self.success = False
-        self.error_message: str | None = None
-
-    def run(self) -> None:
-        try:
-            status = subprocess.run(
-                ["git", "status", "--porcelain"],
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if status.stdout.strip():
-                self.error_message = "Local changes detected. Please commit or stash them first."
-                return
-
-            result = subprocess.run(
-                ["git", "fetch", "origin", "main"],
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if result.returncode != 0:
-                self.error_message = f"Git fetch failed:\n{result.stderr.strip()}"
-                return
-
-            result = subprocess.run(
-                ["git", "reset", "--hard", "origin/main"],
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if result.returncode != 0:
-                self.error_message = f"Git reset failed:\n{result.stderr.strip()}"
-                return
-
-            venv_python = self.repo_root / ".venv" / "bin" / "python"
-            if not venv_python.exists():
-                venv_python = self.repo_root / ".venv" / "Scripts" / "python.exe"
-            requirements = self.repo_root / "requirements.txt"
-            if venv_python.exists() and requirements.exists():
-                subprocess.run(
-                    [
-                        "uv", "pip", "install", "--python", str(venv_python),
-                        "--link-mode=copy", "-r", str(requirements),
-                    ],
-                    cwd=str(self.repo_root),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                )
-
-            self.success = True
-        except subprocess.TimeoutExpired:
-            self.error_message = "Update timed out."
-        except OSError as exc:
-            self.error_message = f"Git is not available: {exc}"
-        except Exception as exc:  # noqa: BLE001 - concise UI message.
-            self.error_message = str(exc)
-
-
 class PreviewProxyWorker(QThread):
     ready = Signal(str, str, str)
     failed = Signal(str, str, str)
@@ -1463,7 +1392,7 @@ class MainWindow(QMainWindow):
         self.last_error_report = ""
         self.current_worker: ConvertWorker | None = None
         self.update_check_worker: UpdateCheckWorker | None = None
-        self.self_update_worker: SelfUpdateWorker | None = None
+        self.update_handoff_dir: Path | None = None
         self.queue_jobs: list[QueueJobSnapshot] = []
         self.queue_run_all_active = False
         self.queue_pause_requested = False
@@ -1580,6 +1509,11 @@ class MainWindow(QMainWindow):
         check_updates_action.triggered.connect(self.check_for_updates)
         help_menu.addAction(check_updates_action)
 
+        update_action = QAction("Update (Only Linux Update)", self)
+        update_action.setEnabled(sys.platform.startswith("linux"))
+        update_action.triggered.connect(self.check_for_updates)
+        help_menu.addAction(update_action)
+
         runtime_action = QAction("Runtime", self)
         runtime_action.triggered.connect(self.show_runtime)
         help_menu.addAction(runtime_action)
@@ -1651,7 +1585,7 @@ class MainWindow(QMainWindow):
     def handle_update_found(self, latest_tag: str, url: str) -> None:
         self.progress_label.setText("Update available")
         repo_root = _app_repo_root()
-        if repo_root is None:
+        if repo_root is None or not sys.platform.startswith("linux"):
             QMessageBox.information(
                 self,
                 "Update Available",
@@ -1664,7 +1598,8 @@ class MainWindow(QMainWindow):
             "Update Available",
             f"Current version: {__version__}\nLatest version: {latest_tag}\n\n"
             f"Update converter automatically in:\n{repo_root}?\n\n"
-            f"This will pull latest changes from GitHub.",
+            f"The converter will close, update in a separate terminal, and restart.\n"
+            f"Local changes must be committed or stashed first.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1674,23 +1609,42 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl(url))
 
     def _start_self_update(self, repo_root: Path, latest_tag: str) -> None:
-        self.progress_label.setText("Updating converter...")
-        worker = SelfUpdateWorker(repo_root)
-        worker.finished.connect(lambda w=worker: self._handle_self_update_finished(w, repo_root, latest_tag))
-        self.self_update_worker = worker
-        worker.start()
+        from .self_update import launch_update
 
-    def _handle_self_update_finished(self, worker: SelfUpdateWorker, repo_root: Path, latest_tag: str) -> None:
-        if not worker.success:
-            QMessageBox.warning(self, "Update Failed", worker.error_message or "Unknown error")
-            self.progress_label.setText("Update failed")
+        if self.update_handoff_dir is not None:
             return
-        QMessageBox.information(
-            self,
-            "Update Complete",
-            f"Converter updated to {latest_tag}.\n\nPlease restart the application.",
-        )
-        self.progress_label.setText(f"Updated to {latest_tag}. Restart required.")
+        if self.current_worker is not None and self.current_worker.isRunning():
+            QMessageBox.warning(self, "Update", "Wait for conversion to finish before updating.")
+            return
+        try:
+            self.settings.sync()
+            self.update_handoff_dir = launch_update(repo_root, latest_tag, _app_logs_dir(self.app_config_dir))
+        except Exception as exc:
+            self.record_error("Update failed", str(exc))
+            QMessageBox.warning(self, "Update Failed", str(exc))
+            return
+        self.setEnabled(False)
+        self.progress_label.setText("Waiting for update terminal...")
+        self._update_handoff_deadline = time.monotonic() + 15
+        self._update_handoff_timer = QTimer(self)
+        self._update_handoff_timer.timeout.connect(self._poll_update_terminal)
+        self._update_handoff_timer.start(100)
+
+    def _poll_update_terminal(self) -> None:
+        directory = self.update_handoff_dir
+        if directory is None:
+            return
+        check_running = self.update_check_worker is not None and self.update_check_worker.isRunning()
+        if (directory / "ready").exists() and not check_running:
+            self._update_handoff_timer.stop()
+            self.close()
+            return
+        if time.monotonic() >= self._update_handoff_deadline:
+            self._update_handoff_timer.stop()
+            (directory / "cancel").touch()
+            self.update_handoff_dir = None
+            self.setEnabled(True)
+            QMessageBox.warning(self, "Update Failed", "The update terminal did not start. The converter will remain open.")
 
     def handle_up_to_date(self, latest_tag: str) -> None:
         self.progress_label.setText("Up to date")
@@ -2220,7 +2174,7 @@ class MainWindow(QMainWindow):
         self.audio_group = QGroupBox("Audio")
         audio_layout = QFormLayout(self.audio_group)
         self.audio_format_combo = QComboBox()
-        self.audio_format_combo.currentIndexChanged.connect(lambda _index: self.refresh_audio_profile_controls())
+        self.audio_format_combo.currentIndexChanged.connect(lambda _index: self.handle_audio_format_changed())
         audio_layout.addRow("Audio Format", self.audio_format_combo)
         self.audio_profile_label = QLabel("Audio Profile")
         self.audio_profile_combo = QComboBox()
@@ -2428,11 +2382,19 @@ class MainWindow(QMainWindow):
     def handle_audio_input_changed(self) -> None:
         self.refresh_audio_controls()
         text = self.audio_input_edit.text().strip()
+        if self.audio_only_enabled():
+            self.output_path_is_manual = False
+            self.refresh_output_path_extension()
         if not text:
             return
         path = Path(text).expanduser()
         if path.exists() and path.is_file():
             self._remember_directory("last_audio_input_dir", path.parent)
+
+    def handle_audio_format_changed(self) -> None:
+        self.refresh_audio_profile_controls()
+        if self.audio_only_enabled():
+            self.refresh_output_path_extension()
 
     def schedule_manual_input_refresh(self) -> None:
         self.input_edit_refresh_timer.start(120)
@@ -2448,6 +2410,10 @@ class MainWindow(QMainWindow):
     def refresh_from_manual_input_path(self) -> None:
         input_text = self.input_edit.text().strip()
         if not input_text:
+            self.refresh_audio_controls()
+            if self.audio_only_enabled():
+                self.output_path_is_manual = False
+                self.refresh_output_path_extension()
             return
         input_path = Path(input_text).expanduser()
         sequence_start = sequence_start_number(input_path)
@@ -2541,13 +2507,13 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Choose output file", start_path)
         if path:
             selected_path = Path(path).expanduser()
-            input_text = self.input_edit.text().strip()
+            input_text = (self.audio_input_edit.text() if self.audio_only_enabled() else self.input_edit.text()).strip()
             auto_output_name = None
             if input_text:
                 auto_output_name = Path(_default_output_path(
                     Path(input_text).expanduser(),
                     self.current_preset(),
-                    output_transform=self.selected_output_transform(),
+                    output_transform=None if self.audio_only_enabled() else self.selected_output_transform(),
                     sequence_start=self.current_input_sequence_start,
                     sequence_end=self.current_input_sequence_end,
                     sequence_start_text=self.current_input_sequence_start_text,
@@ -2559,7 +2525,7 @@ class MainWindow(QMainWindow):
                 self.output_edit.setText(self._auto_output_path(
                     Path(input_text).expanduser(),
                     self.current_preset(),
-                    output_transform=self.selected_output_transform(),
+                    output_transform=None if self.audio_only_enabled() else self.selected_output_transform(),
                     sequence_start=self.current_input_sequence_start,
                     sequence_end=self.current_input_sequence_end,
                     sequence_start_text=self.current_input_sequence_start_text,
@@ -2734,13 +2700,14 @@ class MainWindow(QMainWindow):
         has_audio_controls = mode is not None
         self.audio_group.setVisible(has_audio_controls)
         self.audio_group.setEnabled(has_audio_controls)
+        self.audio_group.setTitle("Audio Only" if self.audio_only_enabled() else "Audio")
         self.refresh_audio_format_options(mode)
         if has_audio_controls:
             self.refresh_audio_profile_controls()
         else:
             self.audio_profile_label.setVisible(False)
             self.audio_profile_combo.setVisible(False)
-        external_audio = mode == "external"
+        external_audio = mode == "external" and not self.audio_only_enabled()
         self.copy_video_add_audio_check.setVisible(external_audio and self.selected_file_type() == "mp4")
         self.copy_video_add_audio_check.setEnabled(external_audio and self.selected_file_type() == "mp4")
         if not external_audio or self.selected_file_type() != "mp4":
@@ -2808,6 +2775,9 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "copy_video_add_audio_check"):
             return
         mux_mode = self.video_copy_audio_mux_enabled()
+        audio_only = self.audio_only_enabled()
+        self.file_type_combo.setEnabled(not audio_only)
+        self.file_type_combo.setToolTip("Choose the output format in Audio Only below." if audio_only else "")
         for widget in (
             self.codec_combo,
             self.codec_profile_combo,
@@ -2817,7 +2787,7 @@ class MainWindow(QMainWindow):
             self.anamorph_output_combo,
             self.jpg_quality_slider,
         ):
-            widget.setEnabled(not mux_mode)
+            widget.setEnabled(not mux_mode and not audio_only)
         self.jpg_quality_label.setEnabled(not mux_mode)
         self.jpg_quality_value_label.setEnabled(not mux_mode)
         self.refresh_fps_control_visibility()
@@ -2845,6 +2815,12 @@ class MainWindow(QMainWindow):
 
     def refresh_output_path_extension(self) -> None:
         if not hasattr(self, "output_edit"):
+            return
+        if self.audio_only_enabled():
+            if not self.output_path_is_manual or not self.output_edit.text().strip():
+                self.output_edit.setText(self._auto_output_path(
+                    Path(self.audio_input_edit.text().strip()).expanduser(), self.current_preset(),
+                ))
             return
         if not self.input_edit.text().strip():
             return
@@ -2886,6 +2862,9 @@ class MainWindow(QMainWindow):
     def external_audio_enabled(self) -> bool:
         return bool(hasattr(self, "audio_input_edit") and self.audio_input_edit.text().strip())
 
+    def audio_only_enabled(self) -> bool:
+        return not self.input_edit.text().strip() and self.external_audio_enabled()
+
     def input_is_video_file(self) -> bool:
         input_text = self.input_edit.text().strip()
         if not input_text or self.input_is_sequence():
@@ -2918,6 +2897,7 @@ class MainWindow(QMainWindow):
             hasattr(self, "copy_video_add_audio_check")
             and self.selected_file_type() == "mp4"
             and self.external_audio_enabled()
+            and not self.audio_only_enabled()
             and self.copy_video_add_audio_check.isChecked()
         )
 
@@ -3054,6 +3034,19 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(index)
 
     def current_preset(self) -> Preset:
+        if self.audio_only_enabled():
+            file_type = self.selected_external_audio_format()
+            option = OUTPUT_OPTIONS[file_type]
+            codec_option = option["codecs"][option["default_codec"]]
+            preset = get_preset(codec_option["preset"])
+            return Preset(
+                id=preset.id, name=preset.name, group=preset.group,
+                output=deepcopy(preset.output), video={"enabled": False},
+                audio=self.selected_audio_settings(
+                    file_type, self.selected_external_audio_profile(), shortest=False,
+                ),
+                filters={},
+            )
         file_type = self.selected_file_type()
         codec = self.selected_codec()
         profile = self.selected_profile()
@@ -3370,26 +3363,31 @@ class MainWindow(QMainWindow):
         return self.preview_source_path
 
     def build_job(self) -> ConvertJob:
-        input_path = Path(self.input_edit.text()).expanduser()
-        output_path = Path(self.output_edit.text()).expanduser()
-        if not output_path:
+        audio_only = self.audio_only_enabled()
+        input_text = (self.audio_input_edit.text() if audio_only else self.input_edit.text()).strip()
+        output_text = self.output_edit.text().strip()
+        if not input_text:
+            raise ValueError("Video or audio input is required")
+        if not output_text:
             raise ValueError("Output path is required")
+        input_path = Path(input_text).expanduser()
+        output_path = Path(output_text).expanduser()
         if same_input_and_output(input_path, output_path):
             raise ValueError("Output path must be different from input path")
         preset = self.current_preset()
         if preset.filters.get("ocio_lut_error"):
             raise ValueError(str(preset.filters["ocio_lut_error"]))
-        input_start_number = self.current_input_sequence_start
-        if input_start_number is None:
+        input_start_number = None if audio_only else self.current_input_sequence_start
+        if input_start_number is None and not audio_only:
             input_start_number = sequence_start_number(input_path)
         in_point, out_point = self._range_points_for_job()
-        frame_step = self.frame_step_spin.value() if self.frame_step_is_available() else None
+        frame_step = self.frame_step_spin.value() if not audio_only and self.frame_step_is_available() else None
         source_frame_start, source_frame_end = self._source_frame_range_for_job() if frame_step is not None else (0, None)
         return ConvertJob(
             input=input_path,
             output=output_path,
             preset=preset,
-            audio_input=Path(self.audio_input_edit.text()).expanduser() if self.external_audio_enabled() else None,
+            audio_input=Path(self.audio_input_edit.text()).expanduser() if self.external_audio_enabled() and not audio_only else None,
             input_start_number=input_start_number,
             output_start_number=self._output_sequence_start_number(preset, input_start_number),
             in_point=in_point,
