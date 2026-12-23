@@ -3,44 +3,22 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-
-def sequence_pattern_from_selection(paths: list[Path]) -> Path | None:
-    if not paths:
-        return None
-
-    first = paths[0]
-    match = split_sequence_name(first.name)
-    if match is None:
-        return None
-
-    prefix, frame_text, suffix = match
-    width = len(frame_text)
-    if not first.parent.exists():
-        return None
-
-    candidates = []
-    for path in first.parent.iterdir():
-        candidate_match = split_sequence_name(path.name)
-        if candidate_match is None:
-            continue
-        candidate_prefix, candidate_frame, candidate_suffix = candidate_match
-        if (
-            candidate_prefix == prefix
-            and candidate_suffix == suffix
-            and len(candidate_frame) == width
-        ):
-            candidates.append(path)
-
-    if not candidates:
-        return None
-    return first.with_name(f"{prefix}%0{width}d{suffix}")
+IMAGE_EXTENSIONS = {".cin", ".cineon", ".dpx", ".exr", ".gif", ".jpeg", ".jpg", ".png",
+                    ".targa", ".tga", ".tif", ".tiff"}
 
 
 def sequence_frames(path: Path) -> list[Path]:
     pattern = sequence_pattern_to_regex(path.name)
     if pattern is None or not path.parent.exists():
         return [path] if path.exists() else []
-    return sorted(candidate for candidate in path.parent.iterdir() if pattern.match(candidate.name))
+    return sorted((candidate for candidate in path.parent.iterdir() if pattern.match(candidate.name)),
+                  key=_sequence_frame_number)
+
+
+def contiguous_sequence_frames(path: Path) -> list[Path]:
+    """Frames of the first gap-free range: exactly what FFmpeg reads from a pattern."""
+    ranges = _contiguous_ranges(sequence_frames(path))
+    return ranges[0] if ranges else []
 
 
 def sequence_groups(directory: Path) -> list[tuple[str, Path, Path, int, int, int, str, str]]:
@@ -49,7 +27,7 @@ def sequence_groups(directory: Path) -> list[tuple[str, Path, Path, int, int, in
         return []
 
     for path in directory.iterdir():
-        if not path.is_file():
+        if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
             continue
         match = split_sequence_name(path.name)
         if match is None:
@@ -58,8 +36,7 @@ def sequence_groups(directory: Path) -> list[tuple[str, Path, Path, int, int, in
         groups.setdefault((prefix, suffix, len(frame_text)), []).append(path)
 
     result = []
-    for (prefix, suffix, width), paths in groups.items():
-        paths = sorted(paths)
+    for (prefix, suffix, width), paths in _merge_overflowed_padding(groups).items():
         if len(paths) < 2:
             continue
         for contiguous_paths in _contiguous_ranges(paths):
@@ -81,6 +58,19 @@ def sequence_groups(directory: Path) -> list[tuple[str, Path, Path, int, int, in
                 last_frame,
             ))
     return sorted(result, key=lambda item: item[0].lower())
+
+
+def _merge_overflowed_padding(groups: dict[tuple[str, str, int], list[Path]]) -> dict[tuple[str, str, int], list[Path]]:
+    """Join 9 -> 10 and 9999 -> 10000: numbers outgrow their padding without a new sequence."""
+    merged: dict[tuple[str, str, int], list[Path]] = {}
+    narrowest: dict[tuple[str, str], int] = {}
+    for (prefix, suffix, width), paths in sorted(groups.items(), key=lambda item: item[0][2]):
+        base = narrowest.get((prefix, suffix))
+        padded = any(split_sequence_name(path.name)[1].startswith("0") for path in paths)  # type: ignore[index]
+        if base is None or padded:
+            narrowest[(prefix, suffix)] = base = width
+        merged.setdefault((prefix, suffix, base), []).extend(paths)
+    return merged
 
 
 def _contiguous_ranges(paths: list[Path]) -> list[list[Path]]:
@@ -126,8 +116,8 @@ def first_sequence_frame(path: Path) -> Path | None:
     pattern = sequence_pattern_to_regex(path.name)
     if pattern is None or not path.parent.exists():
         return None
-    matches = sorted(candidate for candidate in path.parent.iterdir() if pattern.match(candidate.name))
-    return matches[0] if matches else None
+    return min((candidate for candidate in path.parent.iterdir() if pattern.match(candidate.name)),
+               key=_sequence_frame_number, default=None)
 
 
 def sequence_start_number(path: Path) -> int | None:
@@ -144,7 +134,8 @@ def sequence_pattern_to_regex(name: str) -> re.Pattern[str] | None:
     match = re.search(r"%0?(\d*)d", name)
     if not match:
         return None
-    width_text = match.group(1)
-    frame_pattern = r"\d{" + width_text + r"}" if width_text else r"\d+"
+    # printf padding is a minimum: %04d also produces 10000.
+    width = int(match.group(1) or 1)
+    frame_pattern = rf"(?:\d{{{width}}}|[1-9]\d{{{width},}})"
     regex = re.escape(name[: match.start()]) + frame_pattern + re.escape(name[match.end() :])
     return re.compile(f"^{regex}$")

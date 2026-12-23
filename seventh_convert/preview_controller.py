@@ -1,7 +1,6 @@
 """Qt presentation/audio adapter. Playback state and scheduling live in Rust."""
 from __future__ import annotations
 
-from fractions import Fraction
 from pathlib import Path
 import os
 import time
@@ -11,6 +10,7 @@ from PySide6.QtGui import QGuiApplication, QImage, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from .command_builder import build_player_color_filter
+from .exr_metadata import exr_channel_plan
 from .player import RustPlayer, player_executable
 from .player_trace import PlayerTrace
 
@@ -92,9 +92,7 @@ class PreviewController(QObject):
         self._cancel_scrub()
         self._seek.stop()
         try:
-            fps = Fraction(str(w.current_fps)).limit_denominator(100_000)
-            if w.sequence_preview_frames and w.fps_edit.text().strip():
-                fps = Fraction(w.fps_edit.text().strip()).limit_denominator(100_000)
+            fps = w.current_rate
             viewport = w.preview_placeholder
             ratio = viewport.devicePixelRatioF()
             source = {
@@ -102,11 +100,10 @@ class PreviewController(QObject):
                 "files": [str(path.resolve()) for path in w.sequence_preview_frames],
                 "fps_num": fps.numerator, "fps_den": fps.denominator,
                 "filter": build_player_color_filter(w.current_player_preset()),
+                "layer": exr_channel_plan(w.preview_source_path)[0] or "",
                 "max_width": min(8192, max(1, round(viewport.width() * ratio))),
                 "max_height": min(8192, max(1, round(viewport.height() * ratio))),
             }
-            if fps <= 0:
-                raise ValueError("Preview FPS must be positive")
             self.engine.open(source, self.engine.position_us, self.engine.index)
             self._prepare_audio()
             if self._resume:
@@ -125,7 +122,7 @@ class PreviewController(QObject):
             self.trace.record("pending_discarded", reason="source_stop", **self._pending_paint)
             self._pending_paint = None
         self.window.preview_placeholder.player_frame_token = None
-        if self.engine._process is not None:
+        if self.engine._process is not None and not self.engine.stopped_unexpectedly:
             self.engine.command("close")
         if self._audio:
             self._audio.stop()
@@ -230,7 +227,8 @@ class PreviewController(QObject):
             self._audio.pause()
 
     def _flush_reload(self) -> None:
-        if self._reload.isActive():
+        # Any user action also revives an engine that has crashed.
+        if self._reload.isActive() or (self.active and self.engine.stopped_unexpectedly):
             self._reload.stop()
             self._open()
 
@@ -248,16 +246,6 @@ class PreviewController(QObject):
         if path is not None:
             w._sync_auto_pixel_aspect_edit(path)
         aspect = w.selected_pixel_aspect_for_path(path)
-        if not w.sequence_preview_frames and w.selected_preview_pixel_aspect_mode() == "auto":
-            for stream in (w.current_probe_json or {}).get("streams", []):
-                if stream.get("codec_type") == "video":
-                    try:
-                        ratio = Fraction(str(stream.get("sample_aspect_ratio", "1:1")).replace(":", "/"))
-                        if ratio > 0:
-                            aspect = float(ratio)
-                    except (ValueError, ZeroDivisionError):
-                        pass
-                    break
         # Compensate integer rounding of the scaled raster to preserve display aspect.
         aspect *= header["source_width"] * height / (header["source_height"] * width)
         metadata_ns = time.perf_counter_ns()

@@ -46,18 +46,48 @@ class RustPlayer(QObject):
         self._event.connect(self._deliver)
 
     def start(self) -> None:
-        if self._process is not None:
+        if self._process is not None and self._process.poll() is None:
             return
+        self._discard_process()
         executable = player_executable()
         if executable is None:
             raise RuntimeError("Rust preview is not built. Run python -m seventh_convert.build_player")
         if self.trace:
             self.trace.record("engine_start", executable=str(executable), binary_mtime_ns=executable.stat().st_mtime_ns)
         self._process = subprocess.Popen([str(executable)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Workers keep their own process and queue: late output of a dead engine
+        # can never reach its replacement.
+        self._writes = queue.Queue(maxsize=64)
         for target in (self._read, self._write, self._read_errors):
-            worker = threading.Thread(target=target, daemon=True)
+            worker = threading.Thread(target=target, args=(self._process, self._writes), daemon=True)
             self._threads.append(worker)
             worker.start()
+
+    @property
+    def stopped_unexpectedly(self) -> bool:
+        return self._process is not None and not self._closing and self._process.poll() is not None
+
+    def _discard_process(self) -> None:
+        process, self._process = self._process, None
+        if process is None:
+            return
+        try:
+            self._writes.put_nowait(None)
+        except queue.Full:
+            pass  # The writer already stopped on the broken pipe.
+        for worker in self._threads:
+            worker.join(timeout=1)
+        self._threads = []
+        self._close_streams(process)
+
+    @staticmethod
+    def _close_streams(process: subprocess.Popen) -> None:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass  # Unsent bytes of a dead engine.
 
     def command(self, command: str, **fields) -> None:
         if self._closing:
@@ -83,20 +113,20 @@ class RustPlayer(QObject):
         self.position_us, self.index = position_us, index
         self.command("open", source=source, position_us=position_us, index=index)
 
-    def _write(self) -> None:
+    def _write(self, process: subprocess.Popen, writes: queue.Queue) -> None:
         try:
-            assert self._process is not None and self._process.stdin is not None
-            while (packet := self._writes.get()) is not None:
-                self._process.stdin.write(packet)
-                self._process.stdin.flush()
+            assert process.stdin is not None
+            while (packet := writes.get()) is not None:
+                process.stdin.write(packet)
+                process.stdin.flush()
         except (OSError, ValueError) as exc:
             if not self._closing:
-                self._event.emit({"event": "error", "message": f"Rust player input: {exc}"}, b"")
+                self._event.emit({"event": "error", "message": f"Rust player input: {exc}", "_process": process}, b"")
 
-    def _read(self) -> None:
+    def _read(self, process: subprocess.Popen, _writes: queue.Queue) -> None:
         try:
-            assert self._process is not None and self._process.stdout is not None
-            stream = self._process.stdout
+            assert process.stdout is not None
+            stream = process.stdout
             while True:
                 line = stream.readline(65537)
                 if not line:
@@ -132,18 +162,21 @@ class RustPlayer(QObject):
                                           index=header["index"], engine_late_us=header.get("late_us"), bytes=size, width=header["width"], height=header["height"],
                                           read_ms=(header["_received_ns"] - payload_started) / 1e6)
                 if not self._closing:
+                    header["_process"] = process
                     self._event.emit(header, payload)
         except (OSError, ValueError, RuntimeError) as exc:
             if not self._closing:
-                self._event.emit({"event": "error", "message": str(exc)}, b"")
+                self._event.emit({"event": "error", "message": str(exc), "_process": process}, b"")
 
-    def _read_errors(self) -> None:
-        assert self._process is not None and self._process.stderr is not None
+    def _read_errors(self, process: subprocess.Popen, _writes: queue.Queue) -> None:
+        assert process.stderr is not None
         # Always drain the diagnostic pipe. Protocol errors carry actionable context.
-        for _line in self._process.stderr:
+        for _line in process.stderr:
             pass
 
     def _deliver(self, header: dict, payload: bytearray) -> None:
+        if header.pop("_process", self._process) is not self._process:
+            return
         if self._closing or header.get("generation", self.generation) != self.generation:
             if header.get("event") == "frame":
                 self.stale_frames += 1
@@ -185,6 +218,4 @@ class RustPlayer(QObject):
                 pass
             for worker in self._threads:
                 worker.join(timeout=1)
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
+            self._close_streams(process)

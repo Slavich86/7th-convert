@@ -12,13 +12,20 @@ EXR_EXTENSIONS = {".exr"}
 
 OUTPUT_STRUCTURE_KEYS = {
     "channels",
+    "chunkCount",
     "compression",
     "dataWindow",
     "displayWindow",
     "lineOrder",
+    "maxSamplesPerPixel",
+    "name",
     "pixelAspectRatio",
     "screenWindowCenter",
     "screenWindowWidth",
+    # FFmpeg writes scanlines; a copied tile layout makes the pixels unreadable.
+    "tiles",
+    "type",
+    "version",
     "writer",
 }
 
@@ -64,14 +71,45 @@ def preserve_exr_metadata_for_job(job: ConvertJob) -> ExrMetadataCopyResult:
     )
 
 
+def exr_channel_plan(path: Path | None) -> tuple[str | None, list[str]]:
+    """Return the layer FFmpeg must decode (None = top-level RGB) and the channels it drops."""
+    if path is None or not _is_exr_path(path) or not path.is_file():
+        return None, []
+    try:
+        import OpenEXR  # noqa: PLC0415
+
+        source = OpenEXR.InputFile(str(path))
+        try:
+            names = [str(name) for name in source.header().get("channels", {})]
+        finally:
+            _close_openexr_file(source)
+    except Exception:  # noqa: BLE001 - FFmpeg reports unreadable files itself.
+        return None, []
+    layers: dict[str, set[str]] = {}
+    for name in names:
+        layer, _, channel = name.rpartition(".")
+        layers.setdefault(layer, set()).add(channel.upper())
+    top = layers.get("", set())
+    if {"R", "G", "B"} <= top or "Y" in top:
+        layer = None
+    else:
+        layer = next((name for name, channels in layers.items() if {"R", "G", "B"} <= channels), None)
+    used = {"R", "G", "B", "A", "Y", "RY", "BY"}
+    dropped = [name for name in names
+               if name.rpartition(".")[0] != (layer or "") or name.rpartition(".")[2].upper() not in used]
+    return layer, dropped
+
+
 def exr_metadata_frame_pairs(job: ConvertJob) -> list[tuple[Path, Path]]:
     if not _is_exr_path(job.input) or not _is_exr_path(job.output):
         return []
 
     input_is_sequence = "%" in job.input.name
     output_is_sequence = "%" in job.output.name
-    if input_is_sequence != output_is_sequence:
+    if input_is_sequence and not output_is_sequence:
         return []
+    if output_is_sequence and not input_is_sequence:
+        return [(job.input, output) for output in sequence_frames(job.output)[:1]]
 
     if input_is_sequence and output_is_sequence:
         source_start_number = job.output_start_number if job.output_start_number is not None else job.input_start_number

@@ -17,6 +17,7 @@ import urllib.request
 from importlib import resources
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -63,12 +65,18 @@ from PySide6.QtWidgets import (
 from .display_color import MONITORS, display_preset, display_processor
 from .preview_controller import PreviewController
 from .command_builder import ConvertJob, build_ffmpeg_args, build_preview_frame_args, build_preview_proxy_args
-from .converter import format_command, output_exists_for_job, same_input_and_output, validate_job
-from .exr_metadata import preserve_exr_metadata_for_job
-from .ffprobe import duration_seconds, probe
+from .color_transform import ocio_steps
+from .converter import Conversion, ensure_sources_are_safe, format_command, output_exists_for_job
+from .exr_metadata import exr_channel_plan
+from .ffprobe import (
+    audio_codecs, duration_seconds, probe, sample_aspect_ratio, source_is_rgb, source_timecode, usable_audio_tracks, video_stream,
+)
 from .media_support import unsupported_ffmpeg_video_reason
 from .presets import Preset, get_preset, load_presets
-from .sequence import sequence_frames, sequence_groups, sequence_pattern_to_regex, sequence_start_number, split_sequence_name
+from .rates import offset_timecode, parse_rate, rate_text
+from .sequence import (
+    contiguous_sequence_frames, sequence_frames, sequence_groups, sequence_pattern_to_regex, sequence_start_number, split_sequence_name,
+)
 from . import __version__
 
 try:
@@ -116,6 +124,14 @@ VIDEO_INPUT_EXTENSIONS = {
 }
 
 VIDEO_OUTPUT_FILE_TYPES = {"mov", "mp4"}
+
+# Codecs the FFmpeg muxer rejects when source audio is copied unchanged.
+AUDIO_COPY_UNSUPPORTED = {
+    "mov": {"adpcm_ima_wav", "adpcm_ms", "flac", "mlp", "opus", "truehd", "wavpack"},
+    "mp4": {"adpcm_ima_wav", "adpcm_ms", "adpcm_swf", "mlp", "pcm_alaw", "pcm_mulaw", "pcm_u8", "truehd",
+            "wavpack", "wmav1", "wmav2"},
+}
+MP4_MIN_MP3_SAMPLE_RATE = 16000
 
 AUDIO_INPUT_EXTENSIONS = {
     ".aac",
@@ -569,7 +585,6 @@ OUTPUT_OPTIONS = {
                     "mp3_192k_44100": {"label": "192 kb/s / 44.1 kHz", "audio_codec": "libmp3lame", "bitrate": "192k", "sample_rate": 44100},
                     "mp3_128k_44100": {"label": "128 kb/s / 44.1 kHz", "audio_codec": "libmp3lame", "bitrate": "128k", "sample_rate": 44100},
                     "mp3_96k_24000": {"label": "96 kb/s / 24 kHz", "audio_codec": "libmp3lame", "bitrate": "96k", "sample_rate": 24000},
-                    "mp3_64k_14000": {"label": "64 kb/s / 14 kHz", "audio_codec": "libmp3lame", "bitrate": "64k", "sample_rate": 14000},
                     "mp3_32k_8000": {"label": "32 kb/s / 8 kHz", "audio_codec": "libmp3lame", "bitrate": "32k", "sample_rate": 8000},
                 },
                 "default_profile": "mp3_192k_48000",
@@ -592,7 +607,6 @@ OUTPUT_OPTIONS = {
                     "aac_192k_44100": {"label": "192 kb/s / 44.1 kHz", "audio_codec": "aac", "bitrate": "192k", "sample_rate": 44100},
                     "aac_128k_44100": {"label": "128 kb/s / 44.1 kHz", "audio_codec": "aac", "bitrate": "128k", "sample_rate": 44100},
                     "aac_96k_24000": {"label": "96 kb/s / 24 kHz", "audio_codec": "aac", "bitrate": "96k", "sample_rate": 24000},
-                    "aac_64k_14000": {"label": "64 kb/s / 14 kHz", "audio_codec": "aac", "bitrate": "64k", "sample_rate": 14000},
                     "aac_32k_8000": {"label": "32 kb/s / 8 kHz", "audio_codec": "aac", "bitrate": "32k", "sample_rate": 8000},
                 },
                 "default_profile": "aac_192k_48000",
@@ -800,110 +814,63 @@ class ConvertWorker(QThread):
         super().__init__()
         self.job = job
         self.log_path = log_path
-        self.process: subprocess.Popen | None = None
+        self._log_file = None
+        self.conversion = Conversion(job, self._log, self.progress_changed.emit)
+
+    @property
+    def process(self) -> subprocess.Popen | None:
+        return self.conversion.process
 
     def run(self) -> None:
+        self._open_log()
         try:
-            validate_job(self.job)
-            probe_json = probe(self.job.input)
-            unsupported_reason = unsupported_ffmpeg_video_reason(probe_json, self.job.input)
-            if unsupported_reason:
-                raise RuntimeError(unsupported_reason)
-            duration = duration_seconds(probe_json)
-            args = build_ffmpeg_args(self.job)
-            progress_args = args[:-1] + ["-progress", "pipe:1", "-nostats", args[-1]]
-            self.log_line.emit("Command:")
-            self.log_line.emit(format_command(progress_args))
-            self.log_line.emit("")
-
-            progress_duration = _progress_duration_for_job(self.job, duration)
-            total_frames = _progress_total_frames_for_job(self.job)
-            use_frame_progress = total_frames is not None
-            self.log_line.emit("Settings:")
-            self.log_line.emit(f"Input Transform: {_log_transform_value(self.job.preset.filters, 'input')}")
-            self.log_line.emit(f"Output Transform: {_log_transform_value(self.job.preset.filters, 'output')}")
-            if self.job.preset.filters.get("lut3d"):
-                self.log_line.emit(f"OCIO LUT: {self.job.preset.filters['lut3d']}")
-            if self.job.preset.filters.get("ocio_lut_method"):
-                self.log_line.emit(f"OCIO LUT Method: {self.job.preset.filters['ocio_lut_method']}")
-            self.log_line.emit(f"Progress Source: {'frames' if use_frame_progress else 'time'}")
-            self.log_line.emit("")
-            log_file = None
-            if self.log_path:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_file = self.log_path.open("w", encoding="utf-8")
-                log_file.write("Command:\n")
-                log_file.write(format_command(progress_args))
-                log_file.write("\n\nSettings:\n")
-                log_file.write(f"Input Transform: {_log_transform_value(self.job.preset.filters, 'input')}\n")
-                log_file.write(f"Output Transform: {_log_transform_value(self.job.preset.filters, 'output')}\n")
-                if self.job.preset.filters.get("lut3d"):
-                    log_file.write(f"OCIO LUT: {self.job.preset.filters['lut3d']}\n")
-                if self.job.preset.filters.get("ocio_lut_method"):
-                    log_file.write(f"OCIO LUT Method: {self.job.preset.filters['ocio_lut_method']}\n")
-                log_file.write(f"Progress Source: {'frames' if use_frame_progress else 'time'}\n")
-                log_file.write("\nOutput:\n")
-                log_file.flush()
-
-            started = time.monotonic()
-            process = subprocess.Popen(
-                progress_args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            self.process = process
-
-            assert process.stdout is not None
-            for line in process.stdout:
-                if log_file:
-                    log_file.write(line)
-                    log_file.flush()
-                self.log_line.emit(line.rstrip())
-
-                key, _, value = line.strip().partition("=")
-                current = _parse_progress_time(key, value)
-                if current is not None and not use_frame_progress:
-                    percent = _progress_percent(current, progress_duration)
-                    elapsed = max(time.monotonic() - started, 0.001)
-                    status = f"{current:.2f}s elapsed, {elapsed:.1f}s wall"
-                    self.progress_changed.emit(percent, status)
-                elif key == "frame" and total_frames:
-                    try:
-                        frame = int(value)
-                    except ValueError:
-                        continue
-                    percent = _progress_percent(frame, float(total_frames))
-                    status = f"{frame}/{total_frames} frames"
-                    self.progress_changed.emit(percent, status)
-                elif key == "progress" and value == "end":
-                    self.progress_changed.emit(100.0, "Finished")
-
-            return_code = process.wait()
-            if return_code == 0:
-                metadata_result = preserve_exr_metadata_for_job(self.job)
-                if metadata_result.enabled:
-                    message = f"EXR metadata: {metadata_result.message}"
-                    if metadata_result.skipped_frames:
-                        message += f", skipped {metadata_result.skipped_frames} frame(s)"
-                    self.log_line.emit(message)
-                    if log_file:
-                        log_file.write(f"{message}\n")
-                        log_file.flush()
-            if log_file:
-                log_file.close()
-            self.finished_with_code.emit(return_code)
+            filters = self.job.preset.filters
+            self._log("Settings:")
+            self._log(f"Input Transform: {_log_transform_value(filters, 'input')}")
+            self._log(f"Output Transform: {_log_transform_value(filters, 'output')}")
+            for step in filters.get("color_steps") or ():
+                self._log(f"OCIO step: {step['type']} {step.get('path', '')}".rstrip())
+            self._log("")
+            result = self.conversion.run()
+            failure = (result.error, "") if result.error else None
         except Exception as exc:  # noqa: BLE001 - worker reports concise UI errors.
-            log_file = locals().get("log_file")
-            if log_file:
-                log_file.close()
-            self.failed.emit(str(exc), traceback.format_exc())
+            failure = (str(exc), traceback.format_exc())
+        finally:
+            if self._log_file:
+                self._log_file.close()
+                self._log_file = None
+        if failure:
+            self.failed.emit(*failure)
+        else:
+            self.finished_with_code.emit(result.code)
+
+    def _open_log(self) -> None:
+        if not self.log_path:
+            return
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_file = self.log_path.open("w", encoding="utf-8")
+        except OSError as exc:
+            self._log(f"WARNING: log file is unavailable: {exc}")
+
+    def _log(self, line: str) -> None:
+        if self._log_file:
+            self._log_file.write(line + "\n")
+            self._log_file.flush()
+        self.log_line.emit(line)
 
     def cancel(self) -> None:
-        process = self.process
-        if process is not None and process.poll() is None:
-            process.terminate()
+        self.conversion.cancel()
+
+
+class WheelGuard(QObject):
+    """Let the wheel scroll the settings panel instead of changing values under the pointer."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel and not watched.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
 
 
 class UpdateCheckWorker(QThread):
@@ -965,7 +932,8 @@ class PreviewFrameWorker(QThread):
     def run(self) -> None:
         try:
             self.process = subprocess.Popen(
-                build_preview_frame_args(self.source_path, None, self.preset, self.position_ms),
+                build_preview_frame_args(self.source_path, None, self.preset, self.position_ms,
+                                         exr_channel_plan(self.source_path)[0]),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -1399,7 +1367,10 @@ class MainWindow(QMainWindow):
         self.queue_cancel_requested = False
         self._updating_queue_table = False
         self.use_media = os.environ.get("QT_QPA_PLATFORM") != "offscreen" if use_media is None else use_media
-        self.current_fps = 25.0
+        self.source_rate = Fraction(25)
+        self.source_is_vfr = False
+        self.current_input_gap_warning: str | None = None
+        self._audio_copy_replaced = False
         self.fps_value_is_manual = False
         self.current_source_raster_size: QSize | None = None
         self.output_directory_override: Path | None = None
@@ -1458,11 +1429,47 @@ class MainWindow(QMainWindow):
         self._build_logs_tab()
         self._build_menu()
         self.rust_preview = PreviewController(self)
+        self.fps_edit.editingFinished.connect(self.update_range_markers_from_edits)
         self.fps_edit.editingFinished.connect(self.rust_preview.refresh)
         if not self.rust_preview.available:
             self.append_log("Rust preview is not built; using Qt preview. Build with: python -m seventh_convert.build_player")
 
+    @property
+    def current_rate(self) -> Fraction:
+        """Exact source rate; sequences have none of their own and use the FPS field."""
+        if self.input_is_sequence():
+            return parse_rate(self.fps_edit.text()) or Fraction(24)
+        return self.source_rate
+
+    @property
+    def current_fps(self) -> float:
+        return float(self.current_rate)
+
+    def _stop_conversion_before_close(self) -> bool:
+        worker = self.current_worker
+        if worker is None or not worker.isRunning():
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Conversion is running",
+            "Stop the active conversion and close?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self.queue_cancel_requested = True
+        self.queue_run_all_active = False
+        worker.cancel()
+        if not worker.wait(10_000) and worker.process is not None:
+            worker.process.kill()
+        worker.wait()
+        return True
+
     def closeEvent(self, event) -> None:
+        if not self._stop_conversion_before_close():
+            event.ignore()
+            return
         self.rust_preview.shutdown()
         self.sequence_timer.stop()
         self.preview_frame_render_timer.stop()
@@ -1802,11 +1809,6 @@ class MainWindow(QMainWindow):
 
     def converter_state(self) -> dict:
         return {
-            "input": self.input_edit.text().strip(),
-            "audio_input": self.audio_input_edit.text().strip(),
-            "output": self.output_edit.text().strip(),
-            "output_path_is_manual": self.output_path_is_manual,
-            "output_directory_override": str(self.output_directory_override) if self.output_directory_override else "",
             "file_type": self.selected_file_type(),
             "codec": self.selected_codec(),
             "profile": self.selected_profile(),
@@ -1814,8 +1816,6 @@ class MainWindow(QMainWindow):
             "fps_is_manual": self.fps_value_is_manual,
             "frame_step": self.frame_step_spin.value(),
             "time_mode": self.time_mode_combo.currentData(),
-            "in": self.in_edit.text().strip(),
-            "out": self.out_edit.text().strip(),
             "scale": self.scale_slider.value() / 1000,
             "scale_slider": self.scale_slider.value(),
             "output_width": self.output_width_spin.value(),
@@ -1837,6 +1837,7 @@ class MainWindow(QMainWindow):
         }
 
     def apply_user_preset(self, data: dict) -> None:
+        """Apply conversion settings only; paths and In/Out of the current job stay."""
         if not isinstance(data, dict):
             raise ValueError("Preset JSON must be an object")
         converter = data.get("converter")
@@ -1855,14 +1856,15 @@ class MainWindow(QMainWindow):
         self._set_combo_data(self.codec_profile_combo, str(converter.get("profile") or self.selected_profile()))
 
         self.fps_value_is_manual = bool(converter.get("fps_is_manual", True))
-        self.fps_edit.setText(str(converter.get("fps") or self.fps_edit.text()))
+        if self.fps_value_is_manual:
+            self.fps_edit.setText(str(converter.get("fps") or self.fps_edit.text()))
+        else:
+            self.refresh_fps_from_input_metadata()
         try:
             self.frame_step_spin.setValue(int(converter.get("frame_step") or 1))
         except (TypeError, ValueError):
             self.frame_step_spin.setValue(1)
         self._set_combo_data(self.time_mode_combo, str(converter.get("time_mode") or self.time_mode_combo.currentData()))
-        self.in_edit.setText(str(converter.get("in") or ""))
-        self.out_edit.setText(str(converter.get("out") or ""))
         self.update_range_markers_from_edits()
 
         self.preview_pixel_aspect_combo.setCurrentIndex(max(
@@ -1877,35 +1879,31 @@ class MainWindow(QMainWindow):
         self.jpg_quality_slider.setValue(int(converter.get("jpg_quality") or self.jpg_quality_slider.value()))
         self.overwrite_check.setChecked(bool(converter.get("overwrite", False)))
 
-        self.audio_input_edit.setText(str(converter.get("audio_input") or ""))
-        self.refresh_audio_controls()
         self._set_combo_data(self.audio_format_combo, str(converter.get("audio_format") or self.audio_format_combo.currentData()))
         self.refresh_audio_profile_controls()
         self._set_combo_data(self.audio_profile_combo, str(converter.get("audio_profile") or self.audio_profile_combo.currentData()))
         self.copy_video_add_audio_check.setChecked(bool(converter.get("copy_video_add_audio", False)))
 
-        input_path = str(converter.get("input") or "")
-        self.input_edit_refresh_timer.stop()
-        self.input_edit.setText(input_path)
-        self.input_edit_refresh_timer.stop()
-        if input_path:
-            self.refresh_from_manual_input_path()
-
-        output_path = str(converter.get("output") or "")
-        self.output_edit.setText(output_path)
-        self.output_path_is_manual = bool(converter.get("output_path_is_manual", bool(output_path)))
-        output_directory_override = str(converter.get("output_directory_override") or "").strip()
-        self.output_directory_override = Path(output_directory_override).expanduser() if output_directory_override else None
-
         self._set_combo_data(self.input_transform_combo, str(converter.get("input_transform") or self.selected_input_transform()))
         self._set_combo_data(self.output_transform_combo, str(converter.get("output_transform") or self.selected_output_transform()))
         self._set_combo_data(self.output_color_tags_combo, str(converter.get("output_color_tags") or "auto"))
         self.scale_slider.setValue(int(converter.get("scale_slider") or round(float(converter.get("scale") or 1.0) * 1000)))
-        if converter.get("output_width") and converter.get("output_height"):
-            self._set_scale_controls(int(converter["output_width"]), int(converter["output_height"]), self.scale_slider.value() / 1000)
+        self._restore_exact_output_size(converter)
         self.refresh_video_copy_audio_controls()
         self.refresh_preview_display_transform()
         self.refresh_media_info_summary()
+
+    def _restore_exact_output_size(self, converter: dict) -> None:
+        """The slider keeps three decimals; reuse the saved pixels when they describe the same size."""
+        base = self.base_output_raster_size()
+        width, height = int(converter.get("output_width") or 0), int(converter.get("output_height") or 0)
+        if base is None or width <= 0 or height <= 0:
+            return
+        scale = self.scale_slider.value() / 1000
+        tolerance = self.output_dimension_multiple() + 1
+        if (abs(width - base.width() * scale) <= base.width() * 0.0005 + tolerance
+                and abs(height - base.height() * scale) <= base.height() * 0.0005 + tolerance):
+            self._set_scale_controls(width, height, scale)
 
     def _default_save_preset_path(self) -> Path:
         stem = Path(self.output_edit.text().strip()).stem if self.output_edit.text().strip() else "converter_preset"
@@ -1975,7 +1973,22 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._build_player_panel())
-        splitter.addWidget(self._build_settings_panel())
+        settings_panel = self._build_settings_panel()
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_scroll.setWidget(settings_panel)
+        self.settings_scroll.viewport().setAutoFillBackground(False)
+        settings_panel.setAutoFillBackground(False)
+        self.settings_scroll.setMinimumWidth(
+            settings_panel.minimumSizeHint().width() + self.settings_scroll.verticalScrollBar().sizeHint().width())
+        self._wheel_guard = WheelGuard(self)
+        for kind in (QComboBox, QSpinBox, QSlider):
+            for widget in settings_panel.findChildren(kind):
+                widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                widget.installEventFilter(self._wheel_guard)
+        splitter.addWidget(self.settings_scroll)
         splitter.setSizes([700, 420])
         root.addWidget(splitter, stretch=1)
 
@@ -2326,6 +2339,7 @@ class MainWindow(QMainWindow):
         self.current_input_sequence_frame_count = selected.sequence_frame_count
         self.current_input_sequence_start_text = selected.sequence_start_text
         self.current_input_sequence_end_text = selected.sequence_end_text
+        self.current_input_gap_warning = None
         self.current_input_has_audio = False
         self.fps_value_is_manual = False
         self.input_range_edit.setText(self._selected_range_text())
@@ -2392,6 +2406,7 @@ class MainWindow(QMainWindow):
             self._remember_directory("last_audio_input_dir", path.parent)
 
     def handle_audio_format_changed(self) -> None:
+        self._audio_copy_replaced = False
         self.refresh_audio_profile_controls()
         if self.audio_only_enabled():
             self.refresh_output_path_extension()
@@ -2417,7 +2432,15 @@ class MainWindow(QMainWindow):
             return
         input_path = Path(input_text).expanduser()
         sequence_start = sequence_start_number(input_path)
-        frames = sequence_frames(input_path) if sequence_start is not None else []
+        frames = contiguous_sequence_frames(input_path) if sequence_start is not None else []
+        available = len(sequence_frames(input_path)) if frames else 0
+        self.current_input_gap_warning = None
+        if len(frames) < available:
+            self.current_input_gap_warning = (
+                f"sequence has gaps; only {frames[0].name} - {frames[-1].name} "
+                f"({len(frames)} of {available} frames) will be converted"
+            )
+            self.append_log(f"WARNING: {self.current_input_gap_warning}")
         sequence_end = None
         sequence_start_text = None
         sequence_end_text = None
@@ -2458,6 +2481,8 @@ class MainWindow(QMainWindow):
             self._prepare_preview_source(preview_path, is_sequence=bool(frames))
             self.probe_input(preview_path, show_errors=False)
             self._remember_directory("last_video_input_dir", input_path.parent)
+        else:
+            self.current_probe_json = None
 
     def _selected_range_text(self) -> str:
         if not self.current_input_is_sequence:
@@ -2499,6 +2524,10 @@ class MainWindow(QMainWindow):
         ))
         if self.output_directory_override is not None:
             output_path = self.output_directory_override / output_path.name
+        if (output_path.parent == input_path.parent and output_path.suffix.lower() == input_path.suffix.lower()
+                and _clean_sequence_stem(output_path.stem) == _clean_sequence_stem(input_path.stem)):
+            stem = _clean_sequence_stem(output_path.stem)
+            output_path = output_path.with_name(output_path.name.replace(stem, f"{stem}_converted", 1))
         return str(output_path)
 
     def browse_output(self) -> None:
@@ -2557,9 +2586,11 @@ class MainWindow(QMainWindow):
 
         self.current_input_unsupported_reason = unsupported_ffmpeg_video_reason(self.current_probe_json, input_path)
         self.current_input_has_audio = _has_audio_stream(self.current_probe_json)
-        probed_fps = _fps_from_probe(self.current_probe_json)
-        if probed_fps:
-            self.current_fps = probed_fps
+        stream = video_stream(self.current_probe_json)
+        average, nominal = parse_rate(stream.get("avg_frame_rate")), parse_rate(stream.get("r_frame_rate"))
+        self.source_is_vfr = bool(average and nominal and average != nominal)
+        if average or nominal:
+            self.source_rate = average or nominal
         self.refresh_fps_from_input_metadata()
         self.refresh_audio_controls()
         self.update_source_raster_size(_video_size_from_probe(self.current_probe_json))
@@ -2599,12 +2630,22 @@ class MainWindow(QMainWindow):
             self.current_probe_json,
             input_path=Path(self.input_edit.text()).expanduser(),
             fps=self.current_fps,
+            output_fps=float(self._requested_output_rate()),
             sequence_frame_count=self.current_input_sequence_frame_count,
             output_resolution=self.selected_output_raster_size(),
             output_codec=self.selected_output_codec_label(),
             output_color_space=self.selected_output_transform_label(),
-            warning=self.current_input_unsupported_reason,
+            warning=self._input_warning(),
         ))
+
+    def _input_warning(self) -> str | None:
+        warnings = [self.current_input_unsupported_reason, self.current_input_gap_warning]
+        layer, dropped = exr_channel_plan(self.preview_source_path)
+        if layer:
+            warnings.append(f"EXR has no top-level RGB; layer {layer} is used")
+        if dropped:
+            warnings.append(f"EXR channels not exported: {', '.join(dropped)}")
+        return "; ".join(item for item in warnings if item) or None
 
     def refresh_metadata_table(self, input_path: Path | None = None) -> None:
         if not hasattr(self, "metadata_table") or self.current_probe_json is None:
@@ -2722,8 +2763,11 @@ class MainWindow(QMainWindow):
         mode = mode if mode is not None else self.audio_control_mode()
         previous_format = self.audio_format_combo.currentData()
         formats: list[tuple[str, str]] = []
+        copy_allowed = not (set(audio_codecs(self.current_probe_json))
+                            & AUDIO_COPY_UNSUPPORTED.get(self.selected_file_type(), set()))
         if mode == "source":
-            formats.append(("Copy Source Audio", "copy"))
+            if copy_allowed:
+                formats.append(("Copy Source Audio", "copy"))
             formats.append(("No Audio", "none"))
         if mode in {"external", "source"}:
             formats.extend((OUTPUT_OPTIONS[file_type]["label"], file_type) for file_type in ("aac", "mp3", "wav"))
@@ -2737,10 +2781,14 @@ class MainWindow(QMainWindow):
         self.audio_format_combo.clear()
         for label, value in formats:
             self.audio_format_combo.addItem(label, value)
-        if previous_format in new_values:
+        if self._audio_copy_replaced and "copy" in new_values:
+            default_format = "copy"
+        elif previous_format in new_values:
             default_format = str(previous_format)
         else:
-            default_format = "copy" if mode == "source" else "aac"
+            default_format = "copy" if mode == "source" and copy_allowed else "aac"
+        self._audio_copy_replaced = mode == "source" and not copy_allowed and (
+            self._audio_copy_replaced or previous_format not in new_values)
         self.audio_format_combo.setCurrentIndex(max(self.audio_format_combo.findData(default_format), 0))
         self.audio_format_combo.blockSignals(False)
 
@@ -2760,11 +2808,14 @@ class MainWindow(QMainWindow):
         codec_key = option["default_codec"]
         codec_option = option["codecs"][codec_key]
         previous_profile = self.audio_profile_combo.currentData()
+        limit_rate = file_type == "mp3" and self.selected_file_type() == "mp4" and not self.audio_only_enabled()
 
         self.audio_profile_combo.blockSignals(True)
         self.audio_profile_combo.clear()
         self.audio_profile_label.setText(codec_option.get("profile_label", "Audio Profile"))
         for profile_key, profile_option in codec_option["profiles"].items():
+            if limit_rate and profile_option["sample_rate"] < MP4_MIN_MP3_SAMPLE_RATE:
+                continue  # MP4 cannot store MPEG-2.5 audio.
             self.audio_profile_combo.addItem(profile_option["label"], profile_key)
         default_profile = previous_profile if previous_profile in codec_option["profiles"] else codec_option["default_profile"]
         self.audio_profile_combo.setCurrentIndex(max(self.audio_profile_combo.findData(default_profile), 0))
@@ -2839,16 +2890,11 @@ class MainWindow(QMainWindow):
             return
         if self.output_path_is_manual:
             return
-        output_path = Path(current_output)
-        extension = self.current_preset().output.get("extension", output_path.suffix.lstrip("."))
-        input_stem = _clean_sequence_stem(Path(self.input_edit.text()).expanduser().stem)
-        transform_suffix = _output_transform_suffix(self.selected_output_transform())
-        if transform_suffix:
-            input_stem = f"{input_stem}_{transform_suffix}"
-        if self.current_preset().output.get("requires_pattern"):
-            self.output_edit.setText(str(output_path.with_name(f"{input_stem}.%04d.{extension}")))
-        else:
-            self.output_edit.setText(str(output_path.with_name(f"{input_stem}.{extension}")))
+        self.output_edit.setText(self._auto_output_path(
+            Path(self.input_edit.text()).expanduser(),
+            self.current_preset(),
+            output_transform=self.selected_output_transform(),
+        ))
 
     def selected_file_type(self) -> str:
         return str(self.file_type_combo.currentData())
@@ -2910,8 +2956,11 @@ class MainWindow(QMainWindow):
         if file_type == "none":
             return {"enabled": False}
         if file_type == "copy":
-            return {"enabled": True, "codec": "copy"}
-        return self.selected_audio_settings(file_type, self.selected_external_audio_profile(), shortest=False)
+            audio = {"enabled": True, "codec": "copy"}
+        else:
+            audio = self.selected_audio_settings(file_type, self.selected_external_audio_profile(), shortest=False)
+        audio["tracks"] = usable_audio_tracks(self.current_probe_json)
+        return audio
 
     def selected_audio_settings(self, file_type: str, profile_key: str, *, shortest: bool) -> dict:
         option = OUTPUT_OPTIONS[file_type]
@@ -3131,21 +3180,22 @@ class MainWindow(QMainWindow):
             filters["ocio_input_color_space"] = ocio_input_color_space
         if ocio_output_color_space:
             filters["ocio_output_color_space"] = ocio_output_color_space
-        ocio_lut = _ocio_lut_path(
-            selected_input_transform,
-            selected_output_transform,
-            self.active_ocio_config_path(),
-        )
-        if ocio_lut:
-            filters["lut3d"] = str(ocio_lut)
-            filters["ocio_lut_method"] = "PyOpenColorIO Baker iridas_cube"
-        elif _ocio_lut_is_required(selected_input_transform, selected_output_transform):
-            filters["ocio_lut_error"] = "OCIO conversion selected, but LUT generation failed"
+        if (ocio_input_color_space and ocio_output_color_space
+                and ocio_input_color_space != ocio_output_color_space):
+            try:
+                filters["color_steps"] = ocio_steps(
+                    self.active_ocio_config_path(), ocio_input_color_space, ocio_output_color_space)
+            except Exception as exc:  # noqa: BLE001 - OCIO raises its own exception types.
+                filters["ocio_lut_error"] = f"OCIO {ocio_input_color_space} → {ocio_output_color_space} failed: {exc}"
+        filters["source_is_rgb"] = source_is_rgb(self.current_probe_json)
         if self.should_show_fps_control():
-            fps = _parse_positive_float(self.fps_edit.text())
-            filters["fps"] = fps if fps else "source"
-        pixel_aspect = self.selected_pixel_aspect_for_path(self._current_preview_frame_path())
-        filters["output_pixel_aspect"] = pixel_aspect
+            filters["fps"] = self._output_fps_filter()
+        preview_path = self._current_preview_frame_path()
+        filters["pixel_aspect_is_manual"] = self.selected_preview_pixel_aspect_mode() == PIXEL_ASPECT_MANUAL
+        filters["output_pixel_aspect"] = self.selected_pixel_aspect_for_path(preview_path)
+        if (not filters["pixel_aspect_is_manual"] and self.selected_anamorph_output_mode() == ANAMORPH_OUTPUT_PRESERVE
+                and not (preview_path and preview_path.suffix.lower() == ".exr")):
+            filters["output_pixel_aspect"] = 1.0  # FFmpeg already carries the exact source ratio.
         filters["anamorph_output"] = self.selected_anamorph_output_mode()
         filters["preserve_pixel_aspect"] = self.selected_anamorph_output_mode() == ANAMORPH_OUTPUT_PRESERVE
         target_size = self.selected_output_raster_size()
@@ -3167,6 +3217,18 @@ class MainWindow(QMainWindow):
             filters=filters,
         )
 
+    def _requested_output_rate(self) -> Fraction:
+        if self.should_show_fps_control() and self.fps_value_is_manual and not self.input_is_sequence():
+            return parse_rate(self.fps_edit.text()) or self.source_rate
+        return self.current_rate
+
+    def _output_fps_filter(self) -> str:
+        """Resample only when the rate really changes; VFR sources become constant."""
+        if self.input_is_sequence():
+            return "source"  # The rate is already applied while reading the frames.
+        rate = self._requested_output_rate()
+        return rate_text(rate) if rate != self.source_rate or self.source_is_vfr else "source"
+
     def should_show_fps_control(self) -> bool:
         file_type = self.selected_file_type()
         output_is_sequence = bool(OUTPUT_OPTIONS[file_type].get("sequence"))
@@ -3177,9 +3239,7 @@ class MainWindow(QMainWindow):
             return
         if self.fps_value_is_manual:
             return
-        value = 24.0 if self.input_is_sequence() else self.current_fps
-        if value <= 0:
-            return
+        value = 24.0 if self.input_is_sequence() else float(self.source_rate)
         text = _format_summary_fps(value, None)
         self.fps_edit.blockSignals(True)
         self.fps_edit.setText(text)
@@ -3312,7 +3372,7 @@ class MainWindow(QMainWindow):
         return None
 
     def output_dimension_multiple(self) -> int:
-        return 8 if self.selected_file_type() == "mp4" else 1
+        return 2 if self.selected_file_type() == "mp4" else 1
 
     def update_source_raster_size(self, size: QSize | None) -> None:
         if size is None or size.width() <= 0 or size.height() <= 0:
@@ -3346,7 +3406,9 @@ class MainWindow(QMainWindow):
     def selected_pixel_aspect_for_path(self, path: Path | None) -> float:
         if self.selected_preview_pixel_aspect_mode() == PIXEL_ASPECT_MANUAL:
             return _normalized_pixel_aspect(_parse_positive_float(self.manual_pixel_aspect_edit.text()) or 1.0)
-        return _pixel_aspect_for_path(path)
+        if path is not None and path.suffix.lower() == ".exr":
+            return _pixel_aspect_for_path(path)
+        return _normalized_pixel_aspect(sample_aspect_ratio(self.current_probe_json))
 
     def _sync_auto_pixel_aspect_edit(self, path: Path | None) -> None:
         if self.selected_preview_pixel_aspect_mode() == PIXEL_ASPECT_AUTO:
@@ -3370,62 +3432,102 @@ class MainWindow(QMainWindow):
             raise ValueError("Video or audio input is required")
         if not output_text:
             raise ValueError("Output path is required")
+        if not audio_only and self.should_show_fps_control():
+            fps_text = self.fps_edit.text().strip()
+            if fps_text and parse_rate(fps_text) is None:
+                raise ValueError("FPS must be a positive number such as 24, 23.976 or 24000/1001")
         input_path = Path(input_text).expanduser()
         output_path = Path(output_text).expanduser()
-        if same_input_and_output(input_path, output_path):
-            raise ValueError("Output path must be different from input path")
         preset = self.current_preset()
         if preset.filters.get("ocio_lut_error"):
             raise ValueError(str(preset.filters["ocio_lut_error"]))
-        input_start_number = None if audio_only else self.current_input_sequence_start
-        if input_start_number is None and not audio_only:
-            input_start_number = sequence_start_number(input_path)
-        in_point, out_point = self._range_points_for_job()
+        in_ms, out_ms = self._range_ms_for_job()
         frame_step = self.frame_step_spin.value() if not audio_only and self.frame_step_is_available() else None
-        source_frame_start, source_frame_end = self._source_frame_range_for_job() if frame_step is not None else (0, None)
-        return ConvertJob(
+        start_frame = _ms_to_frame(in_ms or 0, self.current_fps)
+        end_frame = _ms_to_frame(out_ms, self.current_fps) if out_ms is not None else None
+        job = ConvertJob(
             input=input_path,
             output=output_path,
             preset=preset,
             audio_input=Path(self.audio_input_edit.text()).expanduser() if self.external_audio_enabled() and not audio_only else None,
-            input_start_number=input_start_number,
-            output_start_number=self._output_sequence_start_number(preset, input_start_number),
-            in_point=in_point,
-            out_point=out_point,
+            in_point=self._source_time(in_ms, audio_only, early_us=1000),
+            out_point=self._source_time(out_ms, audio_only, early_us=3000),
+            exr_layer=None if audio_only else exr_channel_plan(self._current_preview_frame_path())[0],
+            timecode=None if audio_only else self._job_timecode(preset, start_frame),
             frame_step=frame_step,
-            source_frame_start=source_frame_start,
-            source_frame_end=source_frame_end,
+            source_frame_start=start_frame if frame_step is not None else 0,
+            source_frame_end=end_frame if frame_step is not None else None,
             overwrite=self.overwrite_check.isChecked(),
         )
+        if not audio_only and self.input_is_sequence():
+            job = replace(job, **self._sequence_job_fields(input_path, preset, start_frame, end_frame))
+        ensure_sources_are_safe(job)
+        return job
 
-    def _output_sequence_start_number(self, preset: Preset, input_start_number: int | None) -> int | None:
-        if input_start_number is None or not preset.output.get("requires_pattern"):
-            return None
-        in_ms = self._edit_value_to_ms(self.in_edit.text().strip())
-        if in_ms is None:
-            return input_start_number
-        return input_start_number + _ms_to_frame(in_ms, self.current_fps)
+    def _selected_sequence_frames(self, input_path: Path) -> list[Path]:
+        start, end = self.current_input_sequence_start, self.current_input_sequence_end
+        if start is None or end is None:
+            return contiguous_sequence_frames(input_path)
+        return [frame for frame in sequence_frames(input_path)
+                if start <= (_frame_number_from_path(frame) or 0) <= end]
 
-    def _range_points_for_job(self) -> tuple[str | None, str | None]:
-        in_ms = self._edit_value_to_ms(self.in_edit.text().strip())
-        out_ms = self._edit_value_to_ms(self.out_edit.text().strip())
-        if in_ms == 0 and out_ms == 0:
-            return None, None
-        if out_ms == 0:
-            out_ms = None
+    def _sequence_job_fields(self, input_path: Path, preset: Preset, start_frame: int, end_frame: int | None) -> dict:
+        frames = self._selected_sequence_frames(input_path)
+        if not frames:
+            raise ValueError(f"No frames found: {input_path}")
+        count = min(len(frames), end_frame if end_frame is not None else len(frames)) - start_frame
+        if count <= 0:
+            raise ValueError("In/Out lie outside the selected sequence")
+        first = (_frame_number_from_path(frames[0]) or 0) + start_frame
+        return {
+            "input_start_number": first,
+            "output_start_number": first if preset.output.get("requires_pattern") else None,
+            "input_frame_rate": rate_text(self.current_rate),
+            "input_frame_count": count,
+        }
+
+    def _range_ms_for_job(self) -> tuple[int | None, int | None]:
+        values = []
+        for name, edit in (("In", self.in_edit), ("Out", self.out_edit)):
+            text = edit.text().strip()
+            value = self._edit_value_to_ms(text)
+            if text and value is None:
+                expected = "a frame number" if self._time_mode() == "frames" else "a time such as 00:00:10.000"
+                raise ValueError(f"{name} point must be {expected}")
+            values.append(value or None)
+        in_ms, out_ms = values
         if in_ms is not None and out_ms is not None and out_ms <= in_ms:
             raise ValueError("Out point must be greater than In point")
-        return (
-            _ms_to_time(in_ms) if in_ms is not None else None,
-            _ms_to_time(out_ms) if out_ms is not None else None,
-        )
+        return in_ms, out_ms
 
-    def _source_frame_range_for_job(self) -> tuple[int, int | None]:
-        in_ms = self._edit_value_to_ms(self.in_edit.text().strip())
-        out_ms = self._edit_value_to_ms(self.out_edit.text().strip())
-        start = _ms_to_frame(in_ms, self.current_fps) if in_ms is not None else 0
-        end = _ms_to_frame(out_ms, self.current_fps) if out_ms not in {None, 0} else None
-        return start, end
+    def _source_time(self, value_ms: int | None, audio_only: bool, early_us: int) -> str | None:
+        """Use the exact frame time; milliseconds cannot address 29.97 fps frames.
+
+        Containers such as Matroska round timestamps to 1 ms and FFmpeg counts the
+        duration from the first kept frame, so video points are moved slightly early.
+        """
+        if value_ms is None:
+            return None
+        if audio_only:
+            return _ms_to_time(value_ms)
+        rate = self.current_rate
+        micros = _ms_to_frame(value_ms, float(rate)) * 1_000_000 * rate.denominator // rate.numerator
+        if abs(micros - value_ms * 1000) > 1000:
+            micros = value_ms * 1000  # A typed time or a variable-rate frame off the regular grid.
+        if not self.input_is_sequence():
+            micros = max(0, micros - min(early_us, early_us * 100 * rate.denominator // rate.numerator))
+        if micros % 1000 == 0:
+            return _ms_to_time(micros // 1000)
+        return f"{_ms_to_time(micros // 1_000_000 * 1000)[:8]}.{micros % 1_000_000:06d}"
+
+    def _job_timecode(self, preset: Preset, start_frame: int) -> str | None:
+        timecode = source_timecode(self.current_probe_json)
+        if not timecode or preset.output.get("container") not in VIDEO_OUTPUT_FILE_TYPES or self.input_is_sequence():
+            return None
+        output_rate = parse_rate(preset.filters.get("fps")) or self.source_rate
+        if not start_frame and output_rate == self.source_rate:
+            return None
+        return offset_timecode(timecode, start_frame, self.source_rate, output_rate)
 
     def copy_command(self) -> None:
         try:
@@ -3519,9 +3621,12 @@ class MainWindow(QMainWindow):
             f"Audio Codec: {audio.get('codec', 'disabled') if audio.get('enabled', True) else 'disabled'}",
             f"Audio Bitrate: {audio.get('bitrate', '-')}",
             f"Audio Sample Rate: {audio.get('sample_rate', '-')}",
-            f"FPS: {filters.get('fps', 'source')}",
+            f"FPS: {job.input_frame_rate or filters.get('fps', 'source')}",
             f"In: {job.in_point or '-'}",
             f"Out: {job.out_point or '-'}",
+            f"Input Frames: {job.input_frame_count or '-'}",
+            f"EXR Layer: {job.exr_layer or '-'}",
+            f"Timecode: {job.timecode or '-'}",
             f"Frame Step: {job.frame_step or '-'}",
             f"Source Frame Range: {source_frame_range}",
             f"Scale: {scale}",
@@ -3564,9 +3669,11 @@ class MainWindow(QMainWindow):
             return
         snapshot = self.queue_jobs[row]
         job = replace(snapshot.job, output=Path(output_text).expanduser(), overwrite=False)
-        if same_input_and_output(job.input, job.output):
+        try:
+            ensure_sources_are_safe(job)
+        except ValueError as exc:
             self._reset_queue_output_item(row)
-            QMessageBox.warning(self, "Invalid output", "Output path must be different from input path.")
+            QMessageBox.warning(self, "Invalid output", str(exc))
             return
         command = build_ffmpeg_args(job)
         self.queue_jobs[row] = QueueJobSnapshot(
@@ -3705,7 +3812,7 @@ class MainWindow(QMainWindow):
             self.queue_jobs[row] = snapshot
             self.refresh_queue_details()
 
-        log_path = Path("logs") / f"{job.output.stem}.log"
+        log_path = _app_logs_dir(self.app_config_dir) / f"{job.output.name}.log"
         self.progress_bar.setValue(0)
         self.progress_label.setText("Running")
         self._set_queue_status(row, "Running")
@@ -3765,17 +3872,17 @@ class MainWindow(QMainWindow):
             self._set_queue_row_active(row, False)
 
     def _conversion_finished(self, row: int, code: int, continue_queue: bool = False) -> None:
-        if self.queue_cancel_requested:
-            status = "Cancelled"
+        if code == 0:
+            status = "Finished"
         else:
-            status = "Finished" if code == 0 else f"Failed ({code})"
+            status = "Cancelled" if self.queue_cancel_requested else f"Failed ({code})"
         self.progress_label.setText(status)
         self._set_queue_status(row, status)
         if status == "Finished":
             self._set_queue_row_active(row, False)
         self.append_log("")
         self.append_log(status)
-        self.current_worker = None
+        self._release_worker()
         self.stop_convert_button.setEnabled(False)
         if continue_queue and self.queue_run_all_active and not self.queue_pause_requested and not self.queue_cancel_requested:
             QTimer.singleShot(0, self._start_next_active_queue_job)
@@ -3803,7 +3910,7 @@ class MainWindow(QMainWindow):
             command=snapshot.command if snapshot else None,
             traceback_text=traceback_text,
         )
-        self.current_worker = None
+        self._release_worker()
         self.stop_convert_button.setEnabled(False)
         if continue_queue and self.queue_run_all_active and not self.queue_pause_requested and not self.queue_cancel_requested:
             QTimer.singleShot(0, self._start_next_active_queue_job)
@@ -3813,6 +3920,12 @@ class MainWindow(QMainWindow):
         self.queue_cancel_requested = False
         self.start_queue_button.setText("Start All Jobs")
         QMessageBox.warning(self, "Convert failed", message)
+
+    def _release_worker(self) -> None:
+        # The result signal arrives just before the thread itself ends.
+        if self.current_worker is not None:
+            self.current_worker.wait()
+        self.current_worker = None
 
     def append_log(self, line: str) -> None:
         self.log_text.appendPlainText(line)
@@ -3824,6 +3937,7 @@ class MainWindow(QMainWindow):
         self.sequence_frame_index = 0
         self.preview_source_path = path
         self.preview_is_sequence = is_sequence
+        self.current_probe_json = None
         self.preview_proxy_path = None
         self.preview_proxy_requested_for = None
         self.preview_proxy_cache_key = ""
@@ -3866,11 +3980,7 @@ class MainWindow(QMainWindow):
 
         if self.rust_preview.available and self.use_media:
             if is_sequence:
-                self.sequence_preview_frames = sequence_frames(Path(self.input_edit.text()).expanduser())
-                start, end = self.current_input_sequence_start, self.current_input_sequence_end
-                if start is not None and end is not None:
-                    self.sequence_preview_frames = [frame for frame in self.sequence_preview_frames
-                                                    if start <= (_frame_number_from_path(frame) or 0) <= end]
+                self.sequence_preview_frames = self._selected_sequence_frames(Path(self.input_edit.text()).expanduser())
             elif _is_still_image_path(path):
                 self.sequence_preview_frames = [path]
             self.position_slider.setMaximum(max(len(self.sequence_preview_frames) - 1, 0))
@@ -3880,7 +3990,7 @@ class MainWindow(QMainWindow):
             return
 
         if is_sequence:
-            self.sequence_preview_frames = sequence_frames(Path(self.input_edit.text()).expanduser())
+            self.sequence_preview_frames = self._selected_sequence_frames(Path(self.input_edit.text()).expanduser())
             if not self.sequence_preview_frames:
                 self.sequence_preview_frames = [path] if path.exists() else []
             self.position_slider.setMaximum(max(len(self.sequence_preview_frames) - 1, 0))
@@ -4536,6 +4646,9 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    from .runtime_tools import configure_media_tools
+
+    configure_media_tools()
     QApplication.setDesktopFileName("7th-vfx-convertor")
     app = QApplication(sys.argv)
     apply_theme(app)
@@ -4702,50 +4815,6 @@ def apply_theme(app: QApplication) -> None:
         }
         """
     )
-
-
-def _progress_percent(current: float, duration: float | None) -> float:
-    if not duration or duration <= 0:
-        return 0.0
-    return min(current / duration, 1.0) * 100
-
-
-def _parse_progress_time(key: str, value: str) -> float | None:
-    if key in {"out_time_ms", "out_time_us"}:
-        try:
-            return int(value) / 1_000_000
-        except ValueError:
-            return None
-    if key == "out_time":
-        parsed_ms = _time_to_ms(value)
-        return parsed_ms / 1000 if parsed_ms is not None else None
-    return None
-
-
-def _progress_duration_for_job(job: ConvertJob, probed_duration: float | None) -> float | None:
-    total_frames = _progress_total_frames_for_job(job)
-    fps = _job_fps(job)
-    if total_frames and fps:
-        return total_frames / fps
-    if _is_still_image_path(job.input):
-        return None
-    if probed_duration and probed_duration > 0:
-        return probed_duration
-    return None
-
-
-def _progress_total_frames_for_job(job: ConvertJob) -> int | None:
-    if "%" not in job.input.name:
-        return None
-    frames = sequence_frames(job.input)
-    return len(frames) if frames else None
-
-
-def _job_fps(job: ConvertJob) -> float | None:
-    fps = job.preset.filters.get("fps")
-    if isinstance(fps, (int, float)) and fps > 0:
-        return float(fps)
-    return None
 
 
 def _ms_to_time(ms: int) -> str:
@@ -5132,36 +5201,6 @@ def _ocio_display_color_space(config) -> str | None:  # noqa: ANN001 - optional 
     return role_color_space or None
 
 
-def _ocio_lut_path(input_transform: str, output_transform: str, config_path: str, size: int = 32) -> Path | None:
-    input_color_space = _ocio_color_space_name(input_transform)
-    output_color_space = _ocio_color_space_name(output_transform)
-    if not input_color_space or not output_color_space or input_color_space == output_color_space:
-        return None
-    if ocio is None or not config_path.strip():
-        return None
-    path = Path(config_path).expanduser()
-    if not path.exists() or not path.is_file():
-        return None
-    cache_key = hashlib.sha1(
-        f"ocio-baker-v1|{path.resolve()}|{input_color_space}|{output_color_space}|{size}".encode("utf-8")
-    ).hexdigest()
-    lut_path = Path(tempfile.gettempdir()) / "7th-convert" / "ocio_luts" / f"{cache_key}.cube"
-    if lut_path.exists():
-        return lut_path
-    try:
-        config = ocio.Config.CreateFromFile(str(path))
-        _write_ocio_baker_cube_lut(lut_path, config, input_color_space, output_color_space, size)
-    except Exception:  # noqa: BLE001 - invalid OCIO conversion should fall back to no LUT.
-        return None
-    return lut_path
-
-
-def _ocio_lut_is_required(input_transform: str, output_transform: str) -> bool:
-    input_color_space = _ocio_color_space_name(input_transform)
-    output_color_space = _ocio_color_space_name(output_transform)
-    return bool(input_color_space and output_color_space and input_color_space != output_color_space)
-
-
 def _preview_proxy_path(source_path: Path, cache_key: str) -> Path:
     return Path(tempfile.gettempdir()) / "7th-convert" / "preview_proxy" / f"{cache_key}.mp4"
 
@@ -5173,23 +5212,6 @@ def _ocio_color_space_name(value: str) -> str | None:
         return None
     name = value.removeprefix("ocio:").strip()
     return name or None
-
-
-def _write_ocio_baker_cube_lut(
-    path: Path,
-    config,  # noqa: ANN001 - optional OCIO type.
-    input_color_space: str,
-    output_color_space: str,
-    size: int,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    baker = ocio.Baker()
-    baker.setConfig(config)
-    baker.setFormat("iridas_cube")
-    baker.setInputSpace(input_color_space)
-    baker.setTargetSpace(output_color_space)
-    baker.setCubeSize(size)
-    path.write_text(baker.bake(), encoding="utf-8")
 
 
 def _default_input_color_space(path: Path | None) -> str:
@@ -5274,6 +5296,8 @@ def _output_transform_suffix(output_transform: str | None) -> str | None:
     if not output_transform:
         return None
     value = output_transform.strip()
+    if value == "none":
+        return None
     if value.startswith("ocio:"):
         value = value.removeprefix("ocio:")
     value = value.lower()
@@ -5287,6 +5311,7 @@ def _media_summary(
     input_path: Path | None = None,
     fps: float | None = None,
     sequence_frame_count: int | None = None,
+    output_fps: float | None = None,
     output_resolution: QSize | None = None,
     output_codec: str | None = None,
     output_color_space: str | None = None,
@@ -5330,7 +5355,7 @@ def _media_summary(
             lines.append(f"Resolution: {output_resolution.width()} x {output_resolution.height()} px")
         else:
             lines.append("Resolution: unknown")
-        lines.append(f"FPS: {_format_summary_fps(fps, None)}")
+        lines.append(f"FPS: {_format_summary_fps(output_fps or fps, None)}")
         lines.append(f"Codec: {output_codec or 'unknown'}")
         lines.append(f"Color Space: {output_color_space or 'unknown'}")
     return "\n".join(lines)

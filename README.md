@@ -60,7 +60,9 @@ cd 7th-convert
 
 ### Linux
 
-Install FFmpeg through your distribution's package manager, then run:
+If executable `ffmpeg` and `ffprobe` are both installed in `~/.local/bin`, the Linux launcher and Python entry points prefer that pair over system tools. This also applies to the Rust player's child processes. Use **Help → Runtime** to check the selected paths after restarting the converter.
+
+Install FFmpeg through your distribution's package manager or use the user installation above, then run:
 
 ```bash
 chmod +x 7th-vfx-convertor.sh
@@ -109,7 +111,7 @@ Actual codec availability depends on the installed FFmpeg build and hardware. EX
 
 ## Color, geometry and audio
 
-Input and output transforms are separate. `Color Management: None` applies no OCIO LUT, FFmpeg color transform or forced output color metadata. Choose the bundled `Nuke Default OCIO` config or your own `config.ocio` for managed workflows, including ACES.
+Input and output transforms are separate. `Color Management: None` applies no OCIO or FFmpeg color transform. RGB sources (PNG, EXR and similar) encoded to MP4/MOV use the BT.709 matrix and carry only that matrix tag; no other output color metadata is forced. Choose the bundled `Nuke Default OCIO` config or your own `config.ocio` for managed workflows, including ACES.
 
 The **Display** selector above the player offers **sRGB Monitor** and **Rec.709 Monitor**. Input Transform describes the source; the player converts it to the selected monitor space on pause, playback and seek. Output Transform affects export only. The monitor choice is saved independently and does not alter exported files. With Color Management set to None, Display is disabled and no display transform is applied. Custom OCIO configs must provide a corresponding sRGB/Rec.709 color space; a missing space is reported as a player error.
 
@@ -119,7 +121,11 @@ Use embedded audio or `Audio Input` for an external file. `Add Audio Without Re-
 
 For audio-only conversion, leave `Input` empty, add the source to `Audio Input`, and choose the format (MP3, WAV or AAC) and quality in `Audio Only`. The output path follows the audio source; video and color settings are not applied.
 
-Presets store conversion, range, geometry, color and audio settings locally. Overwriting output requires the explicit overwrite option; source media must not be overwritten.
+Presets store conversion, geometry, color and audio settings locally. Loading one keeps the current input, audio, output path and In/Out. Overwriting output requires the explicit overwrite option; source media must not be overwritten.
+
+In is included and Out is excluded. In frame mode, In/Out count frames from 0 at the start of the source or selected sequence range; exported sequences keep the source file numbers. An external `Audio Input` is trimmed to the same In/Out, so it stays in sync with the picture. When video is copied without re-encoding, cut points depend on the source's encoded frames and may differ by a few frames.
+
+If an EXR has no top-level RGB, its first complete RGB layer is used; Media Info and the log list channels that will not be exported. Results are written to a temporary folder beside the destination and replace existing files only after a successful conversion.
 
 ## Hotkeys
 

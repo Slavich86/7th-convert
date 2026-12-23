@@ -11,6 +11,7 @@ COLOR_TRANSFER_MAP = {
     "srgb": "iec61966-2-1",
     "rec709": "bt709",
 }
+SWSCALE_MATRIX = {"bt2020nc": "bt2020"}
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,12 @@ class ConvertJob:
     output_start_number: int | None = None
     in_point: str | None = None
     out_point: str | None = None
+    # Image sequences are addressed by frame, never by time: the first frame is
+    # input_start_number and input_frame_count frames follow at input_frame_rate.
+    input_frame_rate: str | None = None
+    input_frame_count: int | None = None
+    exr_layer: str | None = None
+    timecode: str | None = None
     frame_step: int | None = None
     source_frame_start: int = 0
     source_frame_end: int | None = None
@@ -38,18 +45,26 @@ def build_ffmpeg_args(job: ConvertJob) -> list[str]:
     else:
         args.append("-n")
 
-    if job.in_point and not sampled_sequence:
-        args.extend(["-ss", job.in_point])
+    # Both points are input options, so Out stays a source position after seeking to In.
+    time_range = []
+    if job.in_point:
+        time_range.extend(["-ss", job.in_point])
+    if job.out_point:
+        time_range.extend(["-to", job.out_point])
+
+    if job.input_frame_rate is not None:
+        args.extend(["-framerate", job.input_frame_rate])
+    elif not sampled_sequence:
+        args.extend(time_range)
 
     if job.input_start_number is not None:
         args.extend(["-start_number", str(job.input_start_number)])
+    if job.exr_layer:
+        args.extend(["-layer", job.exr_layer])
 
     args.extend(["-i", str(job.input)])
     if job.audio_input is not None:
-        args.extend(["-i", str(job.audio_input)])
-
-    if job.out_point and not sampled_sequence:
-        args.extend(["-to", job.out_point])
+        args.extend([*time_range, "-i", str(job.audio_input)])
 
     video = job.preset.video
     audio = job.preset.audio
@@ -59,6 +74,12 @@ def build_ffmpeg_args(job: ConvertJob) -> list[str]:
             args.extend(["-map", "0:v:0"])
         if audio.get("enabled", True):
             args.extend(["-map", "1:a:0"])
+    elif video.get("enabled", True) and audio.get("enabled", True) and not video.get("palette"):
+        # FFmpeg alone would keep only one of several audio tracks.
+        args.extend(["-map", "0:v:0"])
+        tracks = audio.get("tracks")
+        for specifier in ["0:a?"] if tracks is None else [f"0:a:{track}" for track in tracks]:
+            args.extend(["-map", specifier])
 
     if video.get("enabled", True):
         _append_video_args(args, video, filters, job)
@@ -72,8 +93,14 @@ def build_ffmpeg_args(job: ConvertJob) -> list[str]:
     else:
         args.append("-an")
 
+    if job.timecode:
+        # The stream tag copied from the source would otherwise win over -timecode.
+        args.extend(["-metadata:s:v:0", f"timecode={job.timecode}", "-timecode", job.timecode])
+
     if sampled_sequence:
-        args.extend(["-fps_mode", "passthrough", "-frame_pts", "1"])
+        # Frame PTS encode source numbers, so the encoder must retain filter ticks.
+        # FFmpeg 8 otherwise rescales them to 1/fps and overwrites sequence frames.
+        args.extend(["-fps_mode", "passthrough", "-enc_time_base:v", "filter", "-frame_pts", "1"])
     elif job.output_start_number is not None:
         args.extend(["-start_number", str(job.output_start_number)])
 
@@ -81,11 +108,15 @@ def build_ffmpeg_args(job: ConvertJob) -> list[str]:
     return args
 
 
-def build_preview_frame_args(input_path: Path, output_path: Path | None, preset: Preset, position_ms: int | None = None) -> list[str]:
+def build_preview_frame_args(
+    input_path: Path, output_path: Path | None, preset: Preset, position_ms: int | None = None, exr_layer: str | None = None,
+) -> list[str]:
     """Render one preview frame through the same filters used by export."""
     args = ["ffmpeg", "-hide_banner", "-y"]
     if position_ms is not None:
         args.extend(["-ss", _milliseconds_to_ffmpeg_time(max(position_ms, 0))])
+    if exr_layer:
+        args.extend(["-layer", exr_layer])
     args.extend(["-i", str(input_path)])
     vf = _video_filter(preset.filters, preset.video)
     if vf:
@@ -147,7 +178,11 @@ def _append_video_args(args: list[str], video: dict, filters: dict, job: Convert
     if codec:
         args.extend(["-c:v", codec])
         if codec == "copy":
+            if job.input_frame_count is not None:
+                args.extend(["-frames:v", str(job.input_frame_count)])
             return
+        if job.preset.output.get("container") == "mp4" and codec in {"libx265", "hevc_nvenc"}:
+            args.extend(["-tag:v", "hvc1"])  # Apple players reject the default hev1 tag.
 
     encoder_options = video.get("encoder_options", {})
     if isinstance(encoder_options, dict):
@@ -188,6 +223,8 @@ def _append_video_args(args: list[str], video: dict, filters: dict, job: Convert
         value = video.get(key)
         if value:
             args.extend([f"-{key}", str(value)])
+        elif key == "colorspace" and _encodes_rgb_as_yuv(video, filters, job):
+            args.extend(["-colorspace", "bt709"])
 
     if video.get("palette"):
         _append_palette_filter_args(args, filters, video, job)
@@ -219,12 +256,18 @@ def _append_audio_args(args: list[str], audio: dict) -> None:
 def _video_filter(filters: dict, video: dict | None = None, job: ConvertJob | None = None) -> str | None:
     parts: list[str] = []
 
+    if job and job.input_frame_count is not None:
+        # Counting frames is exact; a duration limit can lose the last one.
+        parts.append(f"trim=end_frame={job.input_frame_count}")
+
     if job and job.frame_step is not None:
         parts.append(_source_frame_selection_filter(job))
 
+    parts.extend(_color_step_filters(filters.get("color_steps") or ()))
+
     lut3d = filters.get("lut3d")
     if lut3d:
-        parts.append(f"lut3d=file='{_escape_filter_path(str(lut3d))}':interp=tetrahedral")
+        parts.append(f"lut3d=file={_quote_filter_path(str(lut3d))}:interp=tetrahedral")
 
     input_color = filters.get("input_color_space", "none")
     output_color = filters.get("output_color_space", "none")
@@ -239,10 +282,11 @@ def _video_filter(filters: dict, video: dict | None = None, job: ConvertJob | No
     pixel_aspect = _positive_float(filters.get("output_pixel_aspect"))
     anamorph_mode = filters.get("anamorph_output", "preserve")
     baked_pixel_aspect = False
-    if pixel_aspect and pixel_aspect != 1.0:
+    if pixel_aspect and (pixel_aspect != 1.0 or filters.get("pixel_aspect_is_manual")):
         if anamorph_mode == "bake":
             width_expr = f"trunc(iw*{pixel_aspect}/2)*2" if filters.get("force_even_dimensions", False) else f"round(iw*{pixel_aspect})"
-            parts.append(f"scale={width_expr}:ih")
+            height_expr = "trunc(ih/2)*2" if filters.get("force_even_dimensions", False) else "ih"
+            parts.append(f"scale={width_expr}:{height_expr}")
             parts.append("setsar=1")
             baked_pixel_aspect = True
         elif anamorph_mode == "preserve":
@@ -268,8 +312,14 @@ def _video_filter(filters: dict, video: dict | None = None, job: ConvertJob | No
         parts.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
 
     fps = filters.get("fps", "source")
-    if isinstance(fps, (int, float)):
+    if fps and fps != "source":
         parts.append(f"fps={fps}")
+
+    if job and _encodes_rgb_as_yuv(video or {}, filters, job):
+        # Without an explicit matrix swscale would silently use BT.601.
+        matrix = str((video or {}).get("colorspace") or "bt709")
+        parts.append(f"scale=out_color_matrix={SWSCALE_MATRIX.get(matrix, matrix)}")
+        parts.append(f"format={(video or {})['pix_fmt']}")
 
     if not parts:
         return None
@@ -349,8 +399,47 @@ def _milliseconds_to_ffmpeg_time(position_ms: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
 
 
-def _escape_filter_path(path: str) -> str:
-    return path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+def _encodes_rgb_as_yuv(video: dict, filters: dict, job: ConvertJob) -> bool:
+    return bool(
+        job.preset.output.get("container") in {"mov", "mp4"}
+        and str(video.get("pix_fmt") or "").startswith("yuv")
+        and (filters.get("source_is_rgb") or filters.get("color_steps"))
+    )
+
+
+def _color_step_filters(steps) -> list[str]:
+    """Render steps from color_transform.py; math stays in float RGB."""
+    if not steps:
+        return []
+    parts = ["format=gbrpf32le|gbrapf32le"]
+    for step in steps:
+        if step["type"] == "matrix":
+            parts.extend(_matrix_filters(step["values"]))
+        elif step["type"] == "lut1d":
+            # Shift the LUT's lowest input to zero; its domain accounts for the scaling.
+            parts.append(f"exposure=exposure=0:black={step['low']:g}")
+            parts.append(f"lut1d=file={_quote_filter_path(step['path'])}:interp=linear")
+        else:
+            parts.append(f"lut3d=file={_quote_filter_path(step['path'])}:interp=tetrahedral")
+    return parts
+
+
+def _matrix_filters(values) -> list[str]:
+    # colorchannelmixer accepts coefficients in [-2, 2]; larger ones need a second pass.
+    gain = max(1.0, max(abs(value) for value in values) / 2)
+    names = [f"{output}{source}" for output in "rgb" for source in "rgb"]
+    parts = ["colorchannelmixer=" + ":".join(f"{name}={value / gain:.10g}" for name, value in zip(names, values))]
+    while gain > 1:
+        factor = min(gain, 2.0)
+        parts.append(f"colorchannelmixer=rr={factor:.10g}:gg={factor:.10g}:bb={factor:.10g}")
+        gain /= factor
+    return parts
+
+
+def _quote_filter_path(path: str) -> str:
+    # Escaped once for the option parser, then quoted for the filtergraph parser.
+    option = path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return "'" + option.replace("'", "'\\''") + "'"
 
 
 def _positive_float(value: object) -> float | None:
@@ -369,5 +458,5 @@ def build_player_color_filter(preset: Preset) -> str:
     """
     if preset.filters.get("ocio_lut_error"):
         raise ValueError(str(preset.filters["ocio_lut_error"]))
-    filters = {key: preset.filters[key] for key in ("lut3d", "input_color_space", "output_color_space") if key in preset.filters}
+    filters = {key: preset.filters[key] for key in ("color_steps", "lut3d", "input_color_space", "output_color_space") if key in preset.filters}
     return _video_filter(filters, preset.video) or ""

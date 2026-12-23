@@ -13,6 +13,12 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 
+# Linux desktop launchers may omit ~/.local/bin from PATH.
+# Keep FFmpeg and ffprobe from the same user installation together.
+if [ "$(uname -s)" = Linux ] && [ -x "$HOME/.local/bin/ffmpeg" ] && [ -x "$HOME/.local/bin/ffprobe" ]; then
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+
 VENV_DIR="$APP_DIR/.venv"
 APP_PYTHON="$VENV_DIR/bin/python"
 REQUIREMENTS_FILE="$APP_DIR/requirements.txt"
@@ -35,7 +41,6 @@ if [ ! -x "$APP_PYTHON" ]; then
       exit 1
     fi
     python3 -m venv "$VENV_DIR" || exit $?
-    "$APP_PYTHON" -m pip install -r "$REQUIREMENTS_FILE" || exit $?
   fi
 fi
 
@@ -44,15 +49,19 @@ if ! "$APP_PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
   exit 1
 fi
 
-if command -v uv >/dev/null 2>&1; then
-  expected_hash="$("$APP_PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$REQUIREMENTS_FILE")" || exit $?
-  current_hash=""
-  if [ -f "$REQUIREMENTS_MARKER" ]; then
-    current_hash="$(< "$REQUIREMENTS_MARKER")"
-  fi
-  if [ "$expected_hash" != "$current_hash" ]; then
+expected_hash="$("$APP_PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$REQUIREMENTS_FILE")" || exit $?
+current_hash=""
+if [ -f "$REQUIREMENTS_MARKER" ]; then
+  current_hash="$(< "$REQUIREMENTS_MARKER")"
+fi
+if [ "$expected_hash" != "$current_hash" ]; then
+  if command -v uv >/dev/null 2>&1; then
     uv pip install --python "$APP_PYTHON" --link-mode=copy -r "$REQUIREMENTS_FILE" || exit $?
     printf '%s\n' "$expected_hash" > "$REQUIREMENTS_MARKER"
+  elif "$APP_PYTHON" -m pip install -r "$REQUIREMENTS_FILE"; then
+    printf '%s\n' "$expected_hash" > "$REQUIREMENTS_MARKER"
+  else
+    printf 'Could not update dependencies; checking the installed ones.\n' >&2
   fi
 fi
 

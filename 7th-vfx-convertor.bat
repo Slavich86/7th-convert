@@ -37,8 +37,6 @@ call :run_python -m venv "%VENV_DIR%"
 if errorlevel 1 exit /b 1
 set "APP_PYTHON=%VENV_PYTHON%"
 set "APP_PYTHON_ARGS="
-call :run_python -m pip install -r "%REQUIREMENTS_FILE%"
-if errorlevel 1 exit /b 1
 
 :use_venv
 set "APP_PYTHON=%VENV_PYTHON%"
@@ -48,9 +46,14 @@ set "APP_PYTHON_ARGS="
 call :run_python -c "import sys; sys.exit(sys.version_info < (3, 11))"
 if errorlevel 1 goto missing_python
 where uv >nul 2>nul
-if errorlevel 1 goto check_modules
+if errorlevel 1 goto pip_dependencies
 uv pip install --python "%VENV_PYTHON%" --link-mode=copy -r "%REQUIREMENTS_FILE%"
 if errorlevel 1 exit /b 1
+goto check_modules
+
+:pip_dependencies
+call :run_python -m pip install --quiet -r "%REQUIREMENTS_FILE%"
+if errorlevel 1 echo Could not update dependencies; checking the installed ones. 1>&2
 
 :check_modules
 call :run_python -c "import numpy, PySide6, PyOpenColorIO, OpenEXR"
