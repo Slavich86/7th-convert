@@ -203,7 +203,7 @@ def _app_config_dir() -> Path:
 
 def _app_repo_root() -> Path | None:
     candidate = Path(__file__).resolve().parent.parent
-    if (candidate / ".git").exists():
+    if (candidate / ".git").exists() or (candidate / "7th-vfx-convertor.sh").exists():
         return candidate
     return None
 
@@ -1606,7 +1606,8 @@ class MainWindow(QMainWindow):
             f"Current version: {__version__}\nLatest version: {latest_tag}\n\n"
             f"Update converter automatically in:\n{repo_root}?\n\n"
             f"The converter will close, update in a separate terminal, and restart.\n"
-            f"Local changes must be committed or stashed first.",
+            + ("Local changes must be committed or stashed first." if (repo_root / ".git").exists()
+               else "Settings and presets are kept; replaced files go to .previous-version."),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

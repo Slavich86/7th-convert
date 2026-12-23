@@ -51,7 +51,7 @@ The executable is installed in `seventh_convert/bin/`. Cargo is not needed to ru
 
 Requirements: **Python 3.11+**, **FFmpeg and ffprobe** on `PATH`. `uv` is optional; launchers create a local `.venv` using `uv` or Python's `venv`/`pip`. Do not copy a virtual environment between computers.
 
-Get the sources once:
+Coding agents: see [AGENTS.md](AGENTS.md). Download the ZIP from the [latest release](https://github.com/Slavich86/7th-convert/releases/latest) or clone the repository:
 
 ```bash
 git clone https://github.com/Slavich86/7th-convert.git
@@ -97,7 +97,7 @@ Alternatively, make `7th-vfx-convertor.command` executable and double-click it i
 
 Launchers resolve paths relative to their own folder, including paths containing spaces. On Windows, you can also double-click `7th-vfx-convertor.bat`.
 
-`Help → Update (Only Linux Update)` checks for a newer release, starts an independent terminal, closes the converter and restarts it after installation. It requires a clean Git clone, a supported Linux terminal, and `.venv/bin/python`. Updates fast-forward to the selected release tag from `origin`; local changes and divergent commits are preserved by refusing the update. Dependencies are installed with uv (or pip), and the Rust player is rebuilt when available. On failure the terminal stays open and a journal is kept in the application configuration directory under `logs/`. ZIP downloads and copied `publish/` contents cannot self-update. Windows keeps the release check only.
+`Help → Update (Only Linux Update)` checks for a newer release, starts an independent terminal, closes the converter and restarts it after installation. It requires a supported Linux terminal and `.venv/bin/python`, which the launcher creates. A Git clone is fast-forwarded to the release tag from `origin`; local changes and divergent commits are preserved by refusing the update. A folder unpacked from a ZIP is updated from the release archive: replaced files move to `.previous-version`, and a failed update restores them. Dependencies are installed with uv (or pip), and the Rust player is rebuilt when available. On failure the terminal stays open and a journal is kept in the application configuration directory under `logs/`. Settings and presets are stored outside the program folder and are kept. Version 0.4.1 and earlier ZIP downloads must be downloaded again once. Windows keeps the release check only.
 
 ## Formats
 

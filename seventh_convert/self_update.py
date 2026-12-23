@@ -9,8 +9,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.request
+
+ARCHIVE_URL = "https://github.com/Slavich86/7th-convert/archive/refs/tags/{tag}.tar.gz"
+PLAYER_DIR = "seventh_convert/bin"
+PREVIOUS = ".previous-version"
 
 
 def git(repo: Path, *arguments: str) -> str:
@@ -19,8 +25,14 @@ def git(repo: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
+def is_checkout(repo: Path) -> bool:
+    return (repo / ".git").exists()
+
+
 def check_checkout(repo: Path) -> None:
-    if git(repo, "status", "--porcelain", "--untracked-files=normal"):
+    # A locally rebuilt player is a build result, not a user's change.
+    if is_checkout(repo) and git(repo, "status", "--porcelain", "--untracked-files=normal",
+                                 "--", ".", f":(exclude){PLAYER_DIR}"):
         raise RuntimeError("Local changes detected. Commit or stash them before updating.")
     if not (repo / ".venv/bin/python").exists():
         raise RuntimeError("The project's .venv/bin/python is missing.")
@@ -68,7 +80,68 @@ def update_checkout(repo: Path, tag: str, run) -> None:
     # Reject divergent or ahead checkouts: never discard local commits.
     git(repo, "merge-base", "--is-ancestor", "HEAD", target)
     check_checkout(repo)
+    if git(repo, "status", "--porcelain", "--untracked-files=no", "--", PLAYER_DIR):
+        run(["git", "checkout", "HEAD", "--", PLAYER_DIR])
     run(["git", "merge", "--ff-only", target])
+    install_dependencies(repo, run)
+
+
+def download_release(tag: str, directory: Path) -> Path:
+    """Download and unpack a release; return the folder with its files."""
+    archive = directory / "release.tar.gz"
+    with urllib.request.urlopen(ARCHIVE_URL.format(tag=tag), timeout=60) as response, archive.open("wb") as handle:
+        shutil.copyfileobj(response, handle)
+    return unpack_release(archive, directory / "release")
+
+
+def unpack_release(archive: Path, destination: Path) -> Path:
+    with tarfile.open(archive) as package:
+        for member in package.getmembers():
+            path = Path(member.name)
+            if not (member.isfile() or member.isdir()) or path.is_absolute() or ".." in path.parts:
+                raise RuntimeError(f"Unexpected item in the release archive: {member.name}")
+        options = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        package.extractall(destination, **options)
+    folders = list(destination.iterdir())
+    if len(folders) != 1 or not folders[0].is_dir():
+        raise RuntimeError("Unexpected release archive layout")
+    return folders[0]
+
+
+def update_download(repo: Path, tag: str, run, fetch=download_release) -> None:
+    """Update a folder unpacked from a ZIP. Any failure restores the previous files."""
+    check_checkout(repo)
+    with tempfile.TemporaryDirectory(prefix=".7th-update-", dir=repo) as temporary:
+        release = fetch(tag, Path(temporary))
+        version = re.search(r'__version__ = "([^"]+)"', (release / "seventh_convert/__init__.py").read_text(encoding="utf-8"))
+        if version is None or version[1] != tag.removeprefix("v"):
+            raise RuntimeError(f"The downloaded release does not match {tag}")
+        items = sorted(release.iterdir())
+        if any(item.name in {".git", ".venv", "logs", PREVIOUS} for item in items):
+            raise RuntimeError("The release archive contains local working files")
+        backup = Path(temporary) / "previous"
+        backup.mkdir()
+        installed: list[Path] = []
+        try:
+            for item in items:
+                target = repo / item.name
+                if target.exists() or target.is_symlink():
+                    target.rename(backup / item.name)
+                item.rename(target)
+                installed.append(target)
+            install_dependencies(repo, run)
+        except BaseException:
+            for target in installed:
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+            for item in list(backup.iterdir()):
+                item.rename(repo / item.name)
+            raise
+        # Keep one previous version: files edited inside the folder are not lost.
+        shutil.rmtree(repo / PREVIOUS, ignore_errors=True)
+        backup.rename(repo / PREVIOUS)
+
+
+def install_dependencies(repo: Path, run) -> None:
     python = str(repo / ".venv/bin/python")
     uv = shutil.which("uv")
     if uv:
@@ -120,7 +193,8 @@ def main() -> int:
                 if time.monotonic() >= deadline:
                     raise RuntimeError("The converter did not exit within 60 seconds. No files were changed.")
                 time.sleep(0.1)  # Poll process termination, bounded by the deadline.
-            update_checkout(repo, config["tag"], run)
+            update = update_checkout if is_checkout(repo) else update_download
+            update(repo, config["tag"], run)
             report("Update complete. Restarting converter...")
             subprocess.Popen([str(repo / ".venv/bin/python"), "-m", "seventh_convert.ui"],
                              cwd=repo, start_new_session=True, stdout=log, stderr=log)
